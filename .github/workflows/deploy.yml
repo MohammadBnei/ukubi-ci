@@ -52,9 +52,11 @@ jobs:
   guard:
     runs-on: ${{ fromJSON(inputs.runs-on) }}
     timeout-minutes: 5
-    permissions: {}
+    permissions:
+      contents: read # the superseded check reads the branch head
     outputs:
       deploy: ${{ steps.guard.outputs.deploy }}
+      stale: ${{ steps.superseded.outputs.stale }}
     steps:
       # test/check.sh runs this block verbatim; keep the name.
       - name: Decide whether this run may deploy
@@ -72,9 +74,43 @@ jobs:
           echo "deploy=$deploy" >> "$GITHUB_OUTPUT"
           [ "$deploy" = true ] || echo "::notice::$EVENT on $REF does not deploy"
 
+      # A push run on the default branch whose commit is no longer the branch's
+      # head skips its build and deploy: Forgejo queues every pending run of a
+      # caller's concurrency group (GitHub keeps only the newest), and the newer
+      # push's own run builds and deploys that head. So never push to the default
+      # branch with [skip ci] or the Actions token: that head gets no run. A
+      # dispatch, a tag and an unreadable head run as before. image.yml and
+      # deploy.yml carry this step byte for byte (test/reusable.sh); test/check.sh
+      # runs it verbatim; keep the name.
+      - name: Skip a superseded push
+        id: superseded
+        env:
+          EVENT: ${{ github.event_name != 'workflow_call' && github.event_name || github.event.pull_request && 'pull_request' || github.event.workflow_run && 'workflow_run' || github.event.pusher && 'push' || github.event.workflow && 'workflow_dispatch' || 'workflow_call' }}
+          REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          SHA: ${{ github.sha }}
+          URL: ${{ github.server_url }}/${{ github.repository }}.git
+          TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          stale=false
+          if [ "$EVENT" = push ] && [ -n "$DEFAULT_BRANCH" ] && [ "$REF" = "refs/heads/$DEFAULT_BRANCH" ]; then
+            # the token through git's env config, never argv
+            auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')
+            head=$(GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0="Authorization: basic $auth" \
+              git ls-remote "$URL" "$REF" | awk -v r="$REF" '$2 == r {print $1}') || head=
+            if [ -z "$head" ]; then
+              echo "::warning::could not read the head of $REF: not skipping"
+            elif [ "$head" != "$SHA" ]; then
+              stale=true
+              echo "::notice::$REF is at $head, past $SHA: that push's run builds and deploys it, skipping"
+            fi
+          fi
+          echo "stale=$stale" >> "$GITHUB_OUTPUT"
+
   deploy:
     needs: guard
-    if: needs.guard.outputs.deploy == 'true'
+    if: needs.guard.outputs.deploy == 'true' && needs.guard.outputs.stale != 'true'
     runs-on: ${{ fromJSON(inputs.runs-on) }}
     timeout-minutes: 10
     # Not image.yml's per-image group on purpose: GitHub keeps one pending job

@@ -61,7 +61,7 @@ bd false "pull_request_target builds nothing" pull_request_target
 bd true  "push builds"                         push
 bd true  "workflow_dispatch builds"            workflow_dispatch
 bd true  "workflow_run builds"                 workflow_run
-if [ "$(yq '.jobs.build.if' "$WF")" = "needs.guard.outputs.build == 'true'" ]; then ok "build job reads the guard's build"; else bad "build job if is not the guard's build"; fi
+if [ "$(yq '.jobs.build.if' "$WF")" = "needs.guard.outputs.build == 'true' && needs.guard.outputs.stale != 'true'" ]; then ok "build job reads the guard's build"; else bad "build job if is not the guard's build"; fi
 # Every step that logs in, reads Infisical or pushes, and the deploy job, also ask the guard.
 for sn in "Pick the Infisical login" "Read the registry password from Infisical" "Read the registry password over Forgejo OIDC" "Keep only the registry password" "Registry login" "Push" "Registry logout"; do
   if [[ "$(yq ".jobs.build.steps[] | select(.name == \"$sn\") | .if" "$WF")" == *"needs.guard.outputs.publish == 'true'"* ]]; then ok "publish gate on '$sn'"; else bad "no guard gate on '$sn'"; fi
@@ -326,6 +326,25 @@ vbump_link() { local d="$T/vb"; mkdir -p "$d"; printf 'image:\n  tag: "x"\n' > "
   if [ "$rc" = 1 ] && [[ "$out" == *symlink* ]]; then ok "multi symlink refused"; else bad "multi symlink: rc=$rc ($out)"; fi; }
 vbump_link
 
+# 3b. The superseded-push skip, against a throwaway remote whose main is at H.
+step guard "Skip a superseded push" > "$T/sup.sh"
+[ -s "$T/sup.sh" ] || { echo "FAIL extract superseded block"; exit 1; }
+sp="$T/sp"; git init -q --bare "$sp/r.git" -b main; git clone -q "$sp/r.git" "$sp/w" 2>/dev/null
+git -C "$sp/w" -c user.name=t -c user.email=t@t commit -q --allow-empty -m old; OLD=$(git -C "$sp/w" rev-parse HEAD)
+git -C "$sp/w" -c user.name=t -c user.email=t@t commit -q --allow-empty -m new; H=$(git -C "$sp/w" rev-parse HEAD)
+git -C "$sp/w" push -q origin HEAD:main 2>/dev/null
+sup() { # want name EVENT REF SHA [URL]
+  : > "$T/sout"
+  EVENT=$3 REF=$4 DEFAULT_BRANCH=main SHA=$5 URL=${6:-file://$sp/r.git} TOKEN=t GITHUB_OUTPUT="$T/sout" bash "$T/sup.sh" >/dev/null 2>&1
+  if grep -qx "stale=$1" "$T/sout"; then ok "superseded: $2"; else bad "superseded: $2 ($(cat "$T/sout"))"; fi
+}
+sup false "push of main's head builds"            push              refs/heads/main "$H"
+sup true  "push of an older main commit skips"    push              refs/heads/main "$OLD"
+sup false "dispatch of an older commit builds"    workflow_dispatch refs/heads/main "$OLD"
+sup false "push to another branch builds"         push              refs/heads/feat "$OLD"
+sup false "tag push builds"                       push              refs/tags/v1    "$OLD"
+sup false "unreadable remote builds"              push              refs/heads/main "$OLD" "file://$sp/missing.git"
+
 # 4. The stale-run guard, against a throwaway remote. History: A, B (built
 #    commits), a docs commit, then the bot's bump commit pinning B.
 step deploy "Skip a stale run" > "$T/fresh.sh"
@@ -447,7 +466,7 @@ dg true  "dispatch on main deploys"    workflow_dispatch refs/heads/main
 dg false "push on a branch does not"   push              refs/heads/feat
 dg false "pull_request does not"       pull_request      refs/heads/main
 dg false "workflow_run does not"       workflow_run      refs/heads/main
-if [ "$(yq '.jobs.deploy.if' "$DWF")" = "needs.guard.outputs.deploy == 'true'" ]; then ok "deploy.yml deploy job reads the guard only"; else bad "deploy.yml deploy job if"; fi
+if [ "$(yq '.jobs.deploy.if' "$DWF")" = "needs.guard.outputs.deploy == 'true' && needs.guard.outputs.stale != 'true'" ]; then ok "deploy.yml deploy job reads the guard only"; else bad "deploy.yml deploy job if"; fi
 
 # 4b. Version inputs sanity in the build job's Check inputs step.
 step build "Check inputs" > "$T/ci.sh"

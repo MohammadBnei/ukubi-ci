@@ -85,6 +85,10 @@ n=$(yq "[$sel] | length" "$W/deploy.yml")
 if [ "$n" = 4 ] && d=$(diff <(yq -o=json -I0 "$sel" "$W/image.yml") <(yq -o=json -I0 "$sel" "$W/deploy.yml")); then
   ok "deploy: switch, stale guard, bump and commit steps == image.yml"
 else bad "deploy: shared steps drifted from image.yml ($n found): ${d:-}"; fi
+sel='.jobs.guard.steps[] | select(.name == "Skip a superseded push")'
+if [ "$(yq "[$sel] | length" "$W/deploy.yml")" = 1 ] && d=$(diff <(yq -o=json -I0 "$sel" "$W/image.yml") <(yq -o=json -I0 "$sel" "$W/deploy.yml")); then
+  ok "deploy: superseded-push step == image.yml"
+else bad "deploy: superseded-push step drifted from image.yml: ${d:-missing}"; fi
 for f in image deploy; do
   # shellcheck disable=SC2016 # a literal ${{, not a shell expansion
   if yq '.jobs[].steps[].run | select(. != null)' "$W/$f.yml" | grep -qF '${{'; then
