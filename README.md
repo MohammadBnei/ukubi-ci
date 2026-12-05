@@ -623,3 +623,41 @@ through `uses: ./actions/...`. It reaches them by service name (`postgres`,
 `integresql`), which works on a container job (the Forgejo podman runner,
 `ubuntu-latest`); the cancel, kill, lost-PUT, exhausted-pool and two-repo
 cases run locally with `test/dev-db/run.sh`.
+
+## go-cache and go-cache-save
+
+Composite actions that hold one Go job's module and build cache. Pin them by
+commit sha: `MohammadBnei/ukubi-ci/actions/go-cache@<sha>`.
+
+```yaml
+steps:
+  - uses: actions/checkout@<sha>
+  - uses: actions/setup-go@<sha>
+    with: {go-version-file: go.mod, cache: false}
+  - uses: MohammadBnei/ukubi-ci/actions/go-cache@<sha>
+    with:
+      job: test                        # one namespace per job shape
+      epoch: ${{ vars.CACHE_EPOCH }}   # bump the variable to purge every cache
+  - run: go test ./...
+  - if: success()
+    uses: MohammadBnei/ukubi-ci/actions/go-cache-save@<sha>
+```
+
+What it does:
+
+- Sets `GOFLAGS=-trimpath`, after any flags the job already set. Every runner
+  job checks out into a random directory, and without `-trimpath` Go puts that
+  directory into each local package's cache key, so a restored cache missed
+  every package of the repo (voconsteroid's test job: 6.8 s against 2.1 s).
+  One side effect: file paths in panics and test output are module-relative.
+- Only a `pull_request` restores, the newest entry for the same job, Go
+  version and `go.mod`/`go.sum`, else for the same job and Go version. `push`,
+  `schedule` and `workflow_dispatch` start cold and save; a PR job can reach
+  the cache server, so what main builds never starts from what a PR could
+  write (ADR-0089 B1). Any other event, `pull_request_target` included,
+  neither restores nor saves.
+- The key is `<epoch>-go-<job>-<os>-<go version>-<go.mod/go.sum hash>-<run id>`.
+
+`go-cache-save` is a separate action because composite actions have no post
+step; it saves only where `go-cache` decided so, and fails if `go-cache` did
+not run. Self-test: `test/go-cache.sh` runs the decision block for every event.

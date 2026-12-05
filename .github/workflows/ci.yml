@@ -114,7 +114,7 @@ jobs:
           # No cache: the fixture is tiny, and a cache restored on main is untrusted.
           cache: false
       - name: shellcheck
-        run: shellcheck test/check.sh test/reusable.sh test/release.sh
+        run: shellcheck test/check.sh test/reusable.sh test/release.sh test/go-cache.sh
       # release.yml's own install block: one copy of the git-cliff pin.
       - name: Install git-cliff
         run: yq '.jobs.release.steps[] | select(.name == "Install git-cliff") | .run' .github/workflows/release.yml | bash
@@ -125,6 +125,8 @@ jobs:
         run: test/reusable.sh
       - name: release.yml's Release block against throwaway repos
         run: test/release.sh
+      - name: go-cache's decision block against every event
+        run: test/go-cache.sh
 
   # Every job here runs on the Talos runner (k8s-ubuntu-latest, no root, no
   # services:). Image self-tests would need buildah, which only CT 103 has; there

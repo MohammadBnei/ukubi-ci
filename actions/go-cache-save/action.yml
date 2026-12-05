@@ -1,0 +1,23 @@
+name: go-cache-save
+description: >-
+  Save the Go module and build cache that go-cache set up, on push, schedule
+  and dispatch only. Run it after the job's go commands, with if: success().
+runs:
+  using: composite
+  steps:
+    - name: Go cache paths
+      id: paths
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [ -z "${GO_CACHE_SAVE:-}" ]; then echo "::error::go-cache-save: run go-cache first"; exit 1; fi
+        { echo "save=$GO_CACHE_SAVE"; echo "mod=$(go env GOMODCACHE)"; echo "build=$(go env GOCACHE)"; } >> "$GITHUB_OUTPUT"
+
+    - name: Save Go cache
+      if: steps.paths.outputs.save == 'true'
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: |
+          ${{ steps.paths.outputs.mod }}
+          ${{ steps.paths.outputs.build }}
+        key: ${{ env.GO_CACHE_BASE }}-${{ github.run_id }}
