@@ -623,7 +623,7 @@ mkdir -p "$d/elsewhere"; git -C "$d" mv standard-status/a.go elsewhere/a.go; git
 if [ "$(sed -n 's/^status=//p' "$T/pout")" = true ]; then ok "self-test picker: a move out of standard-status runs status"; else bad "self-test picker: a rename hid the old path"; fi
 # A failing diff runs everything.
 : > "$T/pout"; (cd "$d" && BASE=0000000000000000000000000000000000000000 GITHUB_OUTPUT="$T/pout" bash "$T/pick.sh" 2>/dev/null)
-if [ "$(grep -c '=true$' "$T/pout")" = 5 ]; then ok "self-test picker: an unknown base runs all"; else bad "self-test picker: an unknown base must run all"; fi
+if [ "$(grep -c '=true$' "$T/pout")" = 6 ]; then ok "self-test picker: an unknown base runs all"; else bad "self-test picker: an unknown base must run all"; fi
 # Every gate reads an output the changes job sets, and needs it.
 CI=$(dirname "$WF")/ci.yml
 for j in $(yq -r '.jobs | to_entries[] | select((.value.if // "") | test("needs.changes.outputs")) | .key' "$CI"); do
