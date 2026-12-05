@@ -22,6 +22,7 @@ jobs:
     runs-on: k8s-ubuntu-latest
     outputs:
       go: ${{ steps.d.outputs.go }}
+      gocache: ${{ steps.d.outputs.gocache }}
       status: ${{ steps.d.outputs.status }}
       bun: ${{ steps.d.outputs.bun }}
       rust: ${{ steps.d.outputs.rust }}
@@ -46,6 +47,7 @@ jobs:
             if $all || grep -qE "$2" <<<"$files"; then echo "$1=true"; else echo "$1=false"; fi >> "$GITHUB_OUTPUT"
           }
           out go '^(\.github/workflows/go-checks\.yml|test/fixture-go/)'
+          out gocache '^(actions/go-cache|test/go-cache\.sh$|test/fixture-go/)'
           out status '^(\.github/workflows/go-checks\.yml|standard-status/)'
           out bun '^(\.github/workflows/bun-checks\.yml|test/fixture-bun/)'
           out rust '^(\.github/workflows/rust-checks\.yml|test/fixture-rust/)'
@@ -159,6 +161,45 @@ jobs:
       # Reaches the vettool path until ukubicheck (ukubi-go) ships.
       vettool: golang.org/x/tools/go/analysis/passes/nilness/cmd/nilness@v0.52.0
       govulncheck: true
+
+  # The two actions on a real runner: GITHUB_ENV from a composite step reaching the
+  # caller, and go-cache-save reading go-cache's decision (test/go-cache.sh covers the
+  # shell only). A PR restores and skips the save; main saves under job selftest.
+  go-cache-self-test:
+    needs: changes
+    if: needs.changes.outputs.gocache == 'true'
+    runs-on: k8s-ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+        working-directory: test/fixture-go
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: test/fixture-go/go.mod
+          cache: false
+      - uses: ./actions/go-cache
+        id: gocache
+        with:
+          job: selftest
+          epoch: ${{ vars.CACHE_EPOCH || 'e1' }}
+          working-directory: test/fixture-go
+      - name: The caller sees go-cache's environment
+        env:
+          RESTORED: ${{ steps.gocache.outputs.restored-key }}
+        run: |
+          set -euo pipefail
+          [[ " $GOFLAGS " == *" -trimpath"* ]] || { echo "::error::GOFLAGS is '$GOFLAGS'"; exit 1; }
+          [ -n "${GO_CACHE_BASE:-}" ] || { echo "::error::GO_CACHE_BASE is empty"; exit 1; }
+          [ -n "${GO_CACHE_SAVE:-}" ] || { echo "::error::GO_CACHE_SAVE is empty"; exit 1; }
+          echo "base=$GO_CACHE_BASE save=$GO_CACHE_SAVE restored='$RESTORED'"
+          go build ./...
+      - uses: ./actions/go-cache-save
 
   status-self-test:
     needs: changes

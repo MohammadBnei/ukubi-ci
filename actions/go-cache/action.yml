@@ -13,6 +13,9 @@ inputs:
   epoch:
     description: Pass vars.CACHE_EPOCH; bump that variable to purge every cache at once.
     default: e1
+  working-directory:
+    description: Directory of the go.mod whose go.mod and go.sum key the cache.
+    default: .
 outputs:
   restored-key:
     description: The key that was restored, empty on a miss or a cold start.
@@ -33,6 +36,7 @@ runs:
     - name: Go cache keys
       id: keys
       shell: bash
+      working-directory: ${{ inputs.working-directory }}
       env:
         EVENT: ${{ github.event_name }}
         IN_JOB: ${{ inputs.job }}
@@ -46,7 +50,7 @@ runs:
           push|schedule|workflow_dispatch) restore=false save=true ;;
           *) restore=false save=false ;;
         esac
-        case " ${GOFLAGS:-} " in *" -trimpath "*) ;; *) echo "GOFLAGS=${GOFLAGS:+$GOFLAGS }-trimpath" >> "$GITHUB_ENV" ;; esac
+        case " ${GOFLAGS:-} " in *" -trimpath"*) ;; *) echo "GOFLAGS=${GOFLAGS:+$GOFLAGS }-trimpath" >> "$GITHUB_ENV" ;; esac
         h=$({ cat go.mod; [ ! -f go.sum ] || cat go.sum; } | sha256sum | cut -c1-16)
         os=$(printf %s "$RUNNER_OS" | tr "[:upper:]" "[:lower:]")
         prefix="${IN_EPOCH}-go-${IN_JOB}-${os}-$(go env GOVERSION)-"

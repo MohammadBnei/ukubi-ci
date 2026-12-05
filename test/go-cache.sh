@@ -48,6 +48,7 @@ decide '' false false
 run push; check "GOFLAGS: set" eq "$(get GOFLAGS env)" "-trimpath"
 run push test e1 "-mod=mod"; check "GOFLAGS: appended" eq "$(get GOFLAGS env)" "-mod=mod -trimpath"
 run push test e1 "-mod=mod -trimpath"; check "GOFLAGS: not doubled" eq "$(get GOFLAGS env)" ""
+run push test e1 "-trimpath=true"; check "GOFLAGS: -trimpath=true counts" eq "$(get GOFLAGS env)" ""
 
 # 3. Keys: epoch, job, os, Go version, then the go.mod/go.sum hash; paths from go env.
 run pull_request lint e7
@@ -70,8 +71,22 @@ check "save gated" eq "$s" "steps.paths.outputs.save == 'true'"
 yq '.runs.steps[] | select(.name == "Go cache paths") | .run' "$A/go-cache-save/action.yml" > "$T/paths.sh"
 nogo() { (cd "$T/repo" && PATH="$T/bin:$PATH" GITHUB_OUTPUT="$T/out" bash "$T/paths.sh" >/dev/null 2>&1); }
 check "save refuses without go-cache" eval '! nogo'
-: > "$T/out"; (cd "$T/repo" && PATH="$T/bin:$PATH" GO_CACHE_SAVE=false GITHUB_OUTPUT="$T/out" bash "$T/paths.sh" >/dev/null 2>&1)
+: > "$T/out"; (cd "$T/repo" && PATH="$T/bin:$PATH" GO_CACHE_SAVE=false GO_CACHE_BASE=b GITHUB_OUTPUT="$T/out" bash "$T/paths.sh" >/dev/null 2>&1)
 check "save passes the decision through" eq "$(get save out)" false
+: > "$T/out"; (cd "$T/repo" && PATH="$T/bin:$PATH" GO_CACHE_SAVE=true GO_CACHE_BASE=e1-go-test-x GITHUB_OUTPUT="$T/out" bash "$T/paths.sh" >/dev/null 2>&1)
+check "save passes the base through" eq "$(get base out)" e1-go-test-x
+noBase() { (cd "$T/repo" && PATH="$T/bin:$PATH" GO_CACHE_SAVE=true GO_CACHE_BASE='' GITHUB_OUTPUT="$T/out" bash "$T/paths.sh" >/dev/null 2>&1); }
+check "save refuses an empty base" eval '! noBase'
+k=$(yq '.runs.steps[] | select(.name == "Save Go cache") | .with.key' "$A/go-cache-save/action.yml")
+# shellcheck disable=SC2016 # literal ${{ }}
+check "save key is <base>-<run id>" eq "$k" '${{ steps.paths.outputs.base }}-${{ github.run_id }}'
+
+# 6. go-cache's restore: gated on the decision, newest base- entry first, then the prefix.
+r=$(yq '.runs.steps[] | select(.name == "Restore Go cache") | .if' "$A/go-cache/action.yml")
+check "restore gated" eq "$r" "steps.keys.outputs.restore == 'true'"
+rk=$(yq '.runs.steps[] | select(.name == "Restore Go cache") | .with["restore-keys"]' "$A/go-cache/action.yml")
+# shellcheck disable=SC2016 # literal ${{ }}
+check "restore-keys: base- then prefix" eq "$rk" $'${{ steps.keys.outputs.base }}-\n${{ steps.keys.outputs.prefix }}'
 
 echo "$fails failure(s)"
 [ "$fails" = 0 ]

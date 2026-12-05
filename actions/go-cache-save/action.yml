@@ -10,8 +10,8 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        if [ -z "${GO_CACHE_SAVE:-}" ]; then echo "::error::go-cache-save: run go-cache first"; exit 1; fi
-        { echo "save=$GO_CACHE_SAVE"; echo "mod=$(go env GOMODCACHE)"; echo "build=$(go env GOCACHE)"; } >> "$GITHUB_OUTPUT"
+        if [ -z "${GO_CACHE_SAVE:-}" ] || [ -z "${GO_CACHE_BASE:-}" ]; then echo "::error::go-cache-save: run go-cache first"; exit 1; fi
+        { echo "save=$GO_CACHE_SAVE"; echo "base=$GO_CACHE_BASE"; echo "mod=$(go env GOMODCACHE)"; echo "build=$(go env GOCACHE)"; } >> "$GITHUB_OUTPUT"
 
     - name: Save Go cache
       if: steps.paths.outputs.save == 'true'
@@ -20,4 +20,4 @@ runs:
         path: |
           ${{ steps.paths.outputs.mod }}
           ${{ steps.paths.outputs.build }}
-        key: ${{ env.GO_CACHE_BASE }}-${{ github.run_id }}
+        key: ${{ steps.paths.outputs.base }}-${{ github.run_id }}

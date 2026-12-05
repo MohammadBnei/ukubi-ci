@@ -638,6 +638,7 @@ steps:
     with:
       job: test                        # one namespace per job shape
       epoch: ${{ vars.CACHE_EPOCH }}   # bump the variable to purge every cache
+      # working-directory: svc         # where go.mod is, default .
   - run: go test ./...
   - if: success()
     uses: MohammadBnei/ukubi-ci/actions/go-cache-save@<sha>
@@ -649,13 +650,19 @@ What it does:
   job checks out into a random directory, and without `-trimpath` Go puts that
   directory into each local package's cache key, so a restored cache missed
   every package of the repo (voconsteroid's test job: 6.8 s against 2.1 s).
-  One side effect: file paths in panics and test output are module-relative.
+  Side effect: file paths in panics, test output and `runtime.Caller` are
+  module-relative, so code that finds files from its own source path (for
+  example a migrations directory next to a test helper) breaks; use the
+  test's working directory (`os.Getwd`, `testdata/`) instead. go-checks
+  builds with `-trimpath` too.
 - Only a `pull_request` restores, the newest entry for the same job, Go
   version and `go.mod`/`go.sum`, else for the same job and Go version. `push`,
   `schedule` and `workflow_dispatch` start cold and save; a PR job can reach
   the cache server, so what main builds never starts from what a PR could
   write (ADR-0089 B1). Any other event, `pull_request_target` included,
-  neither restores nor saves.
+  neither restores nor saves. Stricter than go-checks, which also saves on a
+  pull request: the runner isolates a PR's writes to that PR's later runs,
+  so the difference only stops a PR from reusing its own earlier build.
 - The key is `<epoch>-go-<job>-<os>-<go version>-<go.mod/go.sum hash>-<run id>`.
 
 `go-cache-save` is a separate action because composite actions have no post

@@ -111,7 +111,7 @@ jobs:
           # -trimpath: every runner job checks out into a random directory, and without it
           # Go keys each local package by that directory, so a restored cache misses them
           # all (see actions/go-cache).
-          case " ${GOFLAGS:-} " in *" -trimpath "*) ;; *) echo "GOFLAGS=${GOFLAGS:+$GOFLAGS }-trimpath" >> "$GITHUB_ENV" ;; esac
+          case " ${GOFLAGS:-} " in *" -trimpath"*) ;; *) echo "GOFLAGS=${GOFLAGS:+$GOFLAGS }-trimpath" >> "$GITHUB_ENV" ;; esac
           # A module without dependencies has no go.sum.
           h=$({ cat go.mod; [ ! -f go.sum ] || cat go.sum; } | sha256sum | cut -c1-16)
           {
