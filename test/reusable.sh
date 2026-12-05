@@ -304,8 +304,11 @@ for f in go rust; do
   extract "$w.yml" "Cache keys" "$T/ck-$f.sh"
 done
 ck() { # want-pr dir ref pr-number
-  local out="$T/out"; : > "$out"
-  (cd "$2" && REF=$3 PR_NUMBER=$4 EPOCH=e1 RUNNER_OS=Linux GITHUB_OUTPUT=$out bash "$T/ck-$5.sh") >/dev/null 2>&1 || { bad "cache keys $5 $3: script failed"; return; }
+  local out="$T/out"; : > "$out"; : > "$T/ckenv"
+  (cd "$2" && REF=$3 PR_NUMBER=$4 EPOCH=e1 RUNNER_OS=Linux GITHUB_OUTPUT=$out GITHUB_ENV=$T/ckenv bash "$T/ck-$5.sh") >/dev/null 2>&1 || { bad "cache keys $5 $3: script failed"; return; }
+  if [ "$5" = go ]; then
+    if grep -qx 'GOFLAGS=-trimpath' "$T/ckenv"; then ok "cache keys go: sets GOFLAGS=-trimpath"; else bad "cache keys go: no GOFLAGS=-trimpath: $(cat "$T/ckenv")"; fi
+  fi
   if grep -qx "pr=$1" "$out" && grep -q '^base=e1-'"$5"'-Linux-' "$out" && grep -q '^prefix=e1-'"$5"'-Linux-$' "$out"; then ok "cache keys $5: pr=$1 for '$3' '$4'"
   else bad "cache keys $5: want pr=$1 for '$3' '$4': $(cat "$out")"; fi
 }
