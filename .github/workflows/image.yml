@@ -82,6 +82,13 @@ on:
           with an empty ref (no release exists yet).
         type: string
         default: ''
+      revision-arg:
+        description: >-
+          Name of a build arg that receives this run's commit sha (GITHUB_SHA), e.g. REVISION.
+          Empty: no arg. Read from the runner, not from a with: expression, which Forgejo
+          evaluates empty inside a reusable call.
+        type: string
+        default: ''
       version-arg:
         description: >-
           Pass --build-arg VERSION: ref's release as X.Y.Z, else X.Y.Z+sha12 on
@@ -329,9 +336,11 @@ jobs:
           LAYERS: ${{ inputs.layers }}
           PULL_NEWER: ${{ inputs.pull-newer }}
           BUILD_SECRETS: ${{ secrets.build-secrets }}
+          REVISION_ARG: ${{ inputs.revision-arg }}
         run: |
           set -euo pipefail
           args=(--isolation chroot --format docker -f "$DOCKERFILE" -t "$REGISTRY/$IMAGE:$TAG")
+          [ -n "$REVISION_ARG" ] && args+=(--build-arg "$REVISION_ARG=$GITHUB_SHA")
           [ "$LAYERS" = true ] && args+=(--layers)
           [ "$PULL_NEWER" = true ] && args+=(--pull=newer)
           [ -n "$TARGET" ] && args+=(--target "$TARGET")
