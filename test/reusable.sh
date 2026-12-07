@@ -155,7 +155,11 @@ fresh; c 'feat: ok'; BODY=$'Summary\r\nClaude-Session: x\r\n'; tr_run 1 "CRLF PR
 fresh; c 'add a thing'; EV=push; B=''; CONV=true; tr_run 0 "push event is a no-op" "no-op"
 fresh; c 'feat: ok'; B=''; tr_run 1 "empty BASE fails closed" "base and head"
 fresh; c 'feat: ok'; B=0123456789abcdef0123456789abcdef01234567; tr_run 1 "BASE not in the repo fails closed" "cannot list"
-fresh; B=$BASE0; tr_run 1 "BASE == HEAD fails closed" "no commits"
+fresh; B=$BASE0; CONV=true; tr_run 0 "BASE == HEAD on main passes (already on main)" "already on"
+fresh; B=$BASE0; BODY=$'Claude-Session: x'; tr_run 1 "head on main: banned PR body still refused" "PR title or body"
+fresh; B=$BASE0; CONV=true; TITLE='Add a thing'; tr_run 1 "head on main: bad PR title still refused" "PR title"
+fresh; c 'feat: side'; SIDE=$(git -C "$R" rev-parse HEAD); c 'feat: beyond'; B=$(git -C "$R" rev-parse HEAD)
+git -C "$R" checkout -q --detach "$SIDE"; CONV=true; tr_run 1 "head not on main, empty range fails closed" "no commits of its own"
 AC='Co-Authored-By: ukubi-agent <noreply@bnei.dev>'; AS='Agent-Session: ukubi-std-x'
 fresh; c "$(printf 'feat: ok\n\n%s\n%s' "$AC" "$AS")"; AGENT=pair; tr_run 0 "pair: both well-formed trailers pass"
 fresh; c 'feat: ok'; AGENT=pair; tr_run 0 "pair: a human commit with neither passes"
