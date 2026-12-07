@@ -150,16 +150,9 @@ on:
           oidc on github.com, forgejo anywhere else.
         type: string
         default: auto
-    secrets:
-      build-secrets:
-        description: Multiline id=value; each becomes `--secret id=<id>` (RUN --mount=type=secret,id=<id>).
-        required: false
-      infisical-client-id:
-        description: Universal-auth client id of an Infisical identity that can read registry-secret-path. Used only by the universal login.
-        required: false
-      infisical-client-secret:
-        description: Universal-auth client secret for infisical-client-id.
-        required: false
+    # Secrets are not declared here: Forgejo rejects a secrets key under workflow_call
+    # ("only supports keys inputs and outputs"). Callers pass them with secrets: inherit.
+    # Used: build-secrets (--secret id=...), infisical-client-id and infisical-client-secret (universal login).
     outputs:
       tag:
         description: The pushed image tag (12-character short sha).
