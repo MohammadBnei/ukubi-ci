@@ -139,7 +139,12 @@ jobs:
           # Fail closed: a range git cannot resolve must not list nothing and pass.
           range=("$HEAD" --not "$BASE" "origin/$BASE_REF")
           shas=$(git rev-list "${range[@]}") || { echo "::error::cannot list the PR's commits"; exit 1; }
-          [ -n "$shas" ] || { echo "::error::the PR has no commits of its own (base $BASE, head $HEAD)"; exit 1; }
+          # An empty range is fine only when the head already sits on the base (the PR landed, or main moved past it):
+          # its commits were checked when they landed. Any other empty range is a PR with no commits of its own.
+          if [ -z "$shas" ]; then
+            git merge-base --is-ancestor "$HEAD" "origin/$BASE_REF" && { echo "::notice::the PR head is already on $BASE_REF: nothing to check"; exit 0; }
+            echo "::error::the PR has no commits of its own (base $BASE, head $HEAD)"; exit 1
+          fi
           merges=$(git rev-list --merges "${range[@]}") || { echo "::error::cannot list the PR's merges"; exit 1; }
           rc=0
           for c in $shas; do
