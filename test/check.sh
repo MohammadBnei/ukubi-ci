@@ -544,13 +544,24 @@ ver "version with a flag refused" 1 "bad version" '1.2.3 --x' '' refs/heads/main
 build_args() { # VERSION_ARG value; empty means unset
   local out="$T/bargs"; : > "$out"
   env -u VERSION_ARG ${1:+VERSION_ARG="$1"} PATH="$T/fake:$PATH" FAKE_OUT="$out" TAG=t CONTEXT=. DOCKERFILE=Dockerfile TARGET='' \
-    BUILD_ARGS=A=b LAYERS=true PULL_NEWER=true BUILD_SECRETS='' REGISTRY=r IMAGE=i bash "$T/build.sh" >/dev/null 2>&1
+    BUILD_ARGS=A=b LAYERS=true PULL_NEWER=true BUILD_SECRETS='' REGISTRY=r IMAGE=i REVISION_ARG='' COMMIT=0123456789ab bash "$T/build.sh" >/dev/null 2>&1
   cat "$out"
 }
 a=$(build_args VERSION=1.2.3+0123456789ab)
 if [[ "$a" == *"--build-arg VERSION=1.2.3+0123456789ab"* && "$a" == *"--build-arg A=b"* ]]; then ok "Build passes --build-arg VERSION next to build-args"; else bad "Build with VERSION_ARG: '$a'"; fi
 a=$(build_args '')
 if [[ "$a" == *"--build-arg A=b"* && "$a" != *VERSION* ]]; then ok "Build without VERSION_ARG adds no VERSION arg"; else bad "Build without VERSION_ARG: '$a'"; fi
+# revision-arg: the built commit, not the triggering one (inputs.ref may differ); no arg when unset
+rev() { # REVISION_ARG value
+  local out="$T/bargs"; : > "$out"
+  env PATH="$T/fake:$PATH" FAKE_OUT="$out" TAG=t CONTEXT=. DOCKERFILE=Dockerfile TARGET='' \
+    BUILD_ARGS='' LAYERS=false PULL_NEWER=false BUILD_SECRETS='' REGISTRY=r IMAGE=i REVISION_ARG="$1" COMMIT=0123456789ab bash "$T/build.sh" >/dev/null 2>&1
+  cat "$out"
+}
+a=$(rev REVISION)
+if [[ "$a" == *"--build-arg REVISION=0123456789ab"* ]]; then ok "Build passes revision-arg as the built commit"; else bad "revision-arg: '$a'"; fi
+a=$(rev '')
+if [[ "$a" != *"--build-arg"* ]]; then ok "Build with no revision-arg adds no build arg"; else bad "empty revision-arg: '$a'"; fi
 
 # 9. Every job has a timeout; only REGISTRY_PASSWORD leaves the Infisical file.
 f=$WF # image-build.yml is gone (#28): one file left, no loop

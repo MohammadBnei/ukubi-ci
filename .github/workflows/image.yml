@@ -264,9 +264,17 @@ jobs:
           VERSION_ARG_ON: ${{ inputs.version-arg }}
           VERSION_IN: ${{ inputs.version }}
           BUILD_ARGS_IN: ${{ inputs.build-args }}
+          REVISION_ARG_IN: ${{ inputs.revision-arg }}
           EXTRA_TAGS_IN: ${{ inputs.extra-tags }}
         run: |
           set -euo pipefail
+          if [ -n "${REVISION_ARG_IN:-}" ]; then
+            [[ "$REVISION_ARG_IN" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || { echo "::error::revision-arg must be a build arg name, got '$REVISION_ARG_IN'"; exit 1; }
+            # build-args after revision-arg would silently override it: one or the other
+            if grep -qE "^[[:space:]]*$REVISION_ARG_IN=" <<<"$BUILD_ARGS_IN"; then
+              echo "::error::build-args already sets $REVISION_ARG_IN; use revision-arg or build-args, not both"; exit 1
+            fi
+          fi
           if [ "$VERSION_ARG_ON" != true ] && [ -n "$VERSION_IN" ]; then
             echo "::warning::version is set but version-arg is false: no VERSION build arg is passed"
           fi
@@ -337,10 +345,11 @@ jobs:
           PULL_NEWER: ${{ inputs.pull-newer }}
           BUILD_SECRETS: ${{ secrets.build-secrets }}
           REVISION_ARG: ${{ inputs.revision-arg }}
+          COMMIT: ${{ steps.commit.outputs.value }}
         run: |
           set -euo pipefail
           args=(--isolation chroot --format docker -f "$DOCKERFILE" -t "$REGISTRY/$IMAGE:$TAG")
-          [ -n "$REVISION_ARG" ] && args+=(--build-arg "$REVISION_ARG=$GITHUB_SHA")
+          [ -n "$REVISION_ARG" ] && args+=(--build-arg "$REVISION_ARG=$COMMIT")
           [ "$LAYERS" = true ] && args+=(--layers)
           [ "$PULL_NEWER" = true ] && args+=(--pull=newer)
           [ -n "$TARGET" ] && args+=(--target "$TARGET")
