@@ -464,6 +464,16 @@ cin "extra-tags: latest and a second tag pass" 0 "" false "" "" $'latest\nstable
 cin "extra-tags: a bad line refused" 1 "bad extra-tags line" false "" "" $'latest\n-x'
 cin "extra-tags: a flag-like line refused" 1 "bad extra-tags line" false "" "" 'a --force'
 cin "extra-tags: a colon (image ref) refused" 1 "bad extra-tags line" false "" "" 'img:latest'
+# revision-arg: a name that is not a build arg name is refused; a build-args line of the same name is refused
+rin() { # name want_rc want_msg revision-arg build-args
+  local out rc; out=$(IMAGE=app VALUES_KEY=.image.tag VERSION_ARG_ON=false VERSION_IN= BUILD_ARGS_IN=$5 REVISION_ARG_IN=$4 EXTRA_TAGS_IN= bash "$T/ci.sh" 2>&1); rc=$?
+  if [ "$rc" = "$2" ] && { [ -z "$3" ] || [[ "$out" == *"$3"* ]]; }; then ok "check inputs: $1"; else bad "check inputs: $1: rc=$rc ($out)"; fi
+}
+rin "revision-arg REVISION passes" 0 "" REVISION ""
+rin "revision-arg with a bad name refused" 1 "must be a build arg name" "A=b" ""
+rin "revision-arg with a digit start refused" 1 "must be a build arg name" "1X" ""
+rin "revision-arg duplicated in build-args refused" 1 "use revision-arg or build-args" REVISION $'  REVISION=x'
+rin "revision-arg vs a longer name passes" 0 "" REVISION "REVISIONX=y"
 
 # 5a. extra-tags and push-default-branch-only: the Push step tags and pushes each
 #     extra tag after the sha tag; the build-only gate sits on every registry step.
