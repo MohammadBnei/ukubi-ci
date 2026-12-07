@@ -357,6 +357,7 @@ jobs:
           done <<< "$BUILD_SECRETS"
           # diagnostic: the build-arg values reach buildah (no secrets are in args; --secret carries a path only)
           printf "buildah args: %q\n" "${args[@]}"
+          echo "diag GITHUB_SHA=[${GITHUB_SHA:-}] GITHUB_REF=[${GITHUB_REF:-}] github.sha-echo"
           sudo -n buildah bud "${args[@]}" "$CONTEXT"
 
       # The action has no single-secret option (a `secret-name` input does not
