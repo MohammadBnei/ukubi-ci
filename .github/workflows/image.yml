@@ -355,6 +355,8 @@ jobs:
             (umask 077; printf '%s' "$val" > "$sdir/$id")
             args+=(--secret "id=$id,src=$sdir/$id")
           done <<< "$BUILD_SECRETS"
+          # diagnostic: the build-arg values reach buildah (no secrets are in args; --secret carries a path only)
+          printf "buildah args: %q\n" "${args[@]}"
           sudo -n buildah bud "${args[@]}" "$CONTEXT"
 
       # The action has no single-secret option (a `secret-name` input does not
