@@ -1,6 +1,6 @@
 # Self-test image for image.yml (ci.yml): the build fails unless the
 # build-arg, the release VERSION and the build secret all arrive. Nothing is pushed.
-FROM docker.io/library/busybox:1.37
+FROM docker.io/library/busybox:1.38
 ARG PROBE
 RUN test "$PROBE" = from-build-args
 ARG VERSION
