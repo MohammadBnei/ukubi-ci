@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   image:
-    uses: MohammadBnei/ukubi-ci/.github/workflows/image.yml@02e43df2895b3851bf1d1fb4ab992cd9aae44257 # v0.17.19
+    uses: MohammadBnei/ukubi-ci/.github/workflows/image.yml@a28a098998c162a392246ec182d9affa500117e1 # v0.17.20
     with:
       runs-on: '["ukubi-build"]'
       image: ukubi-ci-runner
