@@ -412,8 +412,18 @@ dfail() { # name pins substring
 }
 dfail "pin without a digest refused" "a.yaml 0123456789ab" "bad pin"
 dfail "line without a pin refused" "a.yaml" "bad pin"
-dfail "third field refused" "a.yaml $GAME b.yaml" "bad pin"
+dfail "third field that is not a key refused" "a.yaml $GAME b.yaml" "bad pin"
+dfail "fourth field refused" "a.yaml $GAME .image.tag junk" "bad pin"
+dfail "a key with a ; refused" "a.yaml $GAME .image.tag;id" "bad pin"
 dfail "a malformed second line refuses before any edit" "a.yaml $GAME"$'\n'"b.yaml $GAME junk" "bad pin"
+# A per-line values-key (third field) overrides the VALUES_KEY default, per file.
+pk=$T/pinkey; rm -rf "$pk"; mkdir -p "$pk"
+printf 'image:\n  tag: "x"\n' > "$pk/a.yaml"; printf 'hooks:\n  migrate:\n    image:\n      tag: "y"\n' > "$pk/b.yaml"
+out=$(cd "$pk" && VALUES_KEY=.image.tag PINS="a.yaml $GAME"$'\n'"b.yaml $REALM .hooks.migrate.image.tag" bash "$T/dbump.sh" 2>&1) || bad "pin key: bump rc ($out)"
+if [ "$(yq .image.tag "$pk/a.yaml")" = "$GAME" ] && [ "$(yq .hooks.migrate.image.tag "$pk/b.yaml")" = "$REALM" ]; then ok "deploy.yml: a pin line's own values-key lands, the default serves the other"; else bad "pin key: $(cat "$pk"/*.yaml)"; fi
+printf 'image:\n  tag: "x"\n' > "$pk/a.yaml"
+if out=$(cd "$pk" && VALUES_KEY=.image.tag PINS="a.yaml $GAME .nope.tag" bash "$T/dbump.sh" 2>&1); then bad "pin key: an absent key must fail"
+elif [[ "$out" == *"did not land on .nope.tag"* ]]; then ok "deploy.yml: a per-line key absent from its file refused"; else bad "pin key absent: $out"; fi
 dfail "parent-dir path refused" "../a.yaml $GAME" "bad values file"
 dfail "absolute path refused" "/etc/passwd $GAME" "bad values file"
 dfail "blank pins refused" $'\n  \n' "no pins"

@@ -414,7 +414,7 @@ jobs:
           set -euo pipefail
           # Every token reaches curl on stdin (-K), never argv: the runner is shared.
           [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] \
-            || { echo "::error::no Forgejo OIDC token: image.yml needs enable-openid-connect at workflow level"; exit 1; }
+            || { echo "::error::no Forgejo OIDC token: image.yml and images.yml need enable-openid-connect at workflow level"; exit 1; }
           case $ACTIONS_ID_TOKEN_REQUEST_URL in *\?*) sep='&' ;; *) sep='?' ;; esac
           jwt=$(printf 'header = "Authorization: bearer %s"\n' "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
             | curl -sS -K - "${ACTIONS_ID_TOKEN_REQUEST_URL}${sep}audience=infisical" | jq -r '.value // empty') || jwt=
@@ -607,34 +607,38 @@ jobs:
       # on a re-run (attempt > 1; a fresh dispatch, even a rollback, deploys),
       # when the commit already pinned in ANY file is a strict descendant of
       # the built one (the tag is a 12-char sha; unknown or ambiguous deploys).
-      # This step, the bump and the commit are byte-identical in image.yml and
-      # deploy.yml (test/reusable.sh). test/check.sh runs it verbatim; keep the name.
+      # This step, the bump and the commit are byte-identical in image.yml,
+      # deploy.yml and images.yml (test/reusable.sh). test/check.sh runs it verbatim; keep the name.
       - name: Skip a stale run
         id: fresh
         run: |
           set -euo pipefail
           [[ "$BUILT" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::built commit missing or malformed ('$BUILT')"; exit 1; }
           if [ "$(git rev-parse --is-shallow-repository)" = true ]; then git fetch -q --unshallow origin "$BRANCH"; fi
-          # PINS: one "<values file> <sha12>@sha256:<64 hex>" per line.
-          files=(); vals=()
-          while read -r f v extra; do
+          # PINS: one "<values file> <sha12>@sha256:<64 hex> [values-key]" per line;
+          # the key defaults to VALUES_KEY.
+          files=(); vals=(); keys=()
+          while read -r f v key extra; do
             [ -n "$f" ] || continue
             # No ., .. or empty segment: one spelling per file, so the twice check holds.
             [[ "$f" =~ ^[A-Za-z0-9._][A-Za-z0-9._/-]*$ && "/$f/" != *"/./"* && "/$f/" != *"/../"* && "/$f/" != *"//"* ]] \
               || { echo "::error::bad values file: '$f'"; exit 1; }
             [ ! -L "$f" ] || { echo "::error::values file is a symlink: '$f'"; exit 1; }
             [[ "$v" =~ ^[0-9a-f]{12,40}@sha256:[0-9a-f]{64}$ && -z "$extra" ]] \
-              || { echo "::error::bad pin for $f: '$v${extra:+ $extra}' (want <sha12>@sha256:<64 hex>)"; exit 1; }
+              || { echo "::error::bad pin for $f: '$v${key:+ $key}${extra:+ $extra}' (want <sha12>@sha256:<64 hex> [values-key])"; exit 1; }
+            key=${key:-$VALUES_KEY}
+            [[ "$key" =~ ^(\.[A-Za-z0-9_-]+)+$ ]] || { echo "::error::bad pin for $f: bad values-key '$key'"; exit 1; }
             # Every image from the built commit: one rollout, one protocol.
             [[ "$BUILT" == "${v%%@*}"* ]] \
               || { echo "::error::pin for $f is not of the built commit '$BUILT': '$v'"; exit 1; }
             [[ " ${files[*]-} " != *" $f "* ]] || { echo "::error::values file listed twice: '$f'"; exit 1; }
-            files+=("$f"); vals+=("$v")
+            files+=("$f"); vals+=("$v"); keys+=("$key")
           done <<< "$PINS"
           [ "${#files[@]}" -gt 0 ] || { echo "::error::no values file (no pins)"; exit 1; }
           stale=
-          for f in "${files[@]}"; do
-            p=$(yq "$VALUES_KEY" "$f" 2>/dev/null || true); p=${p%%@*}
+          for i in "${!files[@]}"; do
+            f=${files[$i]}
+            p=$(yq "${keys[$i]}" "$f" 2>/dev/null || true); p=${p%%@*}
             pc=$(git rev-parse -q --verify "$p^{commit}" 2>/dev/null || true)
             if [ "${GITHUB_RUN_ATTEMPT:-1}" -gt 1 ] && [ -n "$pc" ] && [ "$pc" != "$BUILT" ] && git merge-base --is-ancestor "$BUILT" "$pc"; then
               stale=$pc
@@ -656,31 +660,33 @@ jobs:
         if: steps.fresh.outputs.ok == 'true'
         run: |
           set -euo pipefail
-          files=(); vals=()
-          while read -r f v extra; do
+          files=(); vals=(); keys=()
+          while read -r f v key extra; do
             [ -n "$f" ] || continue
             # No ., .. or empty segment: one spelling per file, so the twice check holds.
             [[ "$f" =~ ^[A-Za-z0-9._][A-Za-z0-9._/-]*$ && "/$f/" != *"/./"* && "/$f/" != *"/../"* && "/$f/" != *"//"* ]] \
               || { echo "::error::bad values file: '$f'"; exit 1; }
             [ ! -L "$f" ] || { echo "::error::values file is a symlink: '$f'"; exit 1; }
             [[ "$v" =~ ^[0-9a-f]{12,40}@sha256:[0-9a-f]{64}$ && -z "$extra" ]] \
-              || { echo "::error::bad pin for $f: '$v${extra:+ $extra}' (want <sha12>@sha256:<64 hex>)"; exit 1; }
+              || { echo "::error::bad pin for $f: '$v${key:+ $key}${extra:+ $extra}' (want <sha12>@sha256:<64 hex> [values-key])"; exit 1; }
+            key=${key:-$VALUES_KEY}
+            [[ "$key" =~ ^(\.[A-Za-z0-9_-]+)+$ ]] || { echo "::error::bad pin for $f: bad values-key '$key'"; exit 1; }
             # Every image from the built commit: one rollout, one protocol.
             [[ "$BUILT" == "${v%%@*}"* ]] \
               || { echo "::error::pin for $f is not of the built commit '$BUILT': '$v'"; exit 1; }
             [[ " ${files[*]-} " != *" $f "* ]] || { echo "::error::values file listed twice: '$f'"; exit 1; }
-            files+=("$f"); vals+=("$v")
+            files+=("$f"); vals+=("$v"); keys+=("$key")
           done <<< "$PINS"
           [ "${#files[@]}" -gt 0 ] || { echo "::error::no values file (no pins)"; exit 1; }
-          leaf=${VALUES_KEY##*.}
-          dots=${VALUES_KEY//[^.]/}
-          indent=$(printf '%*s' $(( (${#dots} - 1) * 2 )) '')
           for i in "${!files[@]}"; do
-            f=${files[$i]}; TAG=${vals[$i]}
+            f=${files[$i]}; TAG=${vals[$i]}; key=${keys[$i]}
+            leaf=${key##*.}
+            dots=${key//[^.]/}
+            indent=$(printf '%*s' $(( (${#dots} - 1) * 2 )) '')
             # First bump on a deploy branch: the pin file starts as the key alone.
             if [ -n "${DEPLOY_BRANCH:-}" ] && [ "$DEPLOY_BRANCH" != "${BRANCH:-}" ] && [ ! -e "$f" ]; then
               mkdir -p "$(dirname "$f")"
-              read -ra segs <<< "${VALUES_KEY//./ }"; ind=''
+              read -ra segs <<< "${key//./ }"; ind=''
               {
                 echo "# Image pin, written by ukubi-ci on every deploy; ArgoCD layers it over the default branch's values."
                 for k in "${segs[@]:0:${#segs[@]}-1}"; do echo "$ind$k:"; ind="$ind  "; done
@@ -691,8 +697,8 @@ jobs:
             # Same sha and digest: nothing to bump. buildah bud is not reproducible
             # (created timestamp), so any rebuild gets a new digest and redeploys;
             # only re-running this deploy job alone lands here.
-            if [ "$(yq "$VALUES_KEY" "$f")" = "$TAG" ]; then
-              echo "::notice::$f $VALUES_KEY is already $TAG"; continue
+            if [ "$(yq "$key" "$f")" = "$TAG" ]; then
+              echo "::notice::$f $key is already $TAG"; continue
             fi
             orig=$(mktemp); cp "$f" "$orig"
             sed -i -E "s/^(${indent}${leaf}: \")[^\"]+(\")/\1${TAG}\2/" "$f"
@@ -700,8 +706,8 @@ jobs:
             # image) and a second same-named key elsewhere.
             [ "$(diff "$orig" "$f" | grep -c '^[<>]')" = 2 ] \
               || { echo "::error::tag bump must change exactly one line of $f"; exit 1; }
-            [ "$(yq "$VALUES_KEY" "$f")" = "$TAG" ] \
-              || { echo "::error::tag bump did not land on $VALUES_KEY in $f"; exit 1; }
+            [ "$(yq "$key" "$f")" = "$TAG" ] \
+              || { echo "::error::tag bump did not land on $key in $f"; exit 1; }
           done
 
       # One commit for every file: a multi-image rollout lands atomically.
