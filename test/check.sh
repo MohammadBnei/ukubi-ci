@@ -594,7 +594,7 @@ line2'"
 # github.event_name only through the EVENT map below (scripts decide), and no
 # if: in them reads github.event except trailers' pull_request check.
 emap="\${{ github.event_name != 'workflow_call' && github.event_name || github.event.pull_request && 'pull_request' || github.event.workflow_run && 'workflow_run' || github.event.pusher && 'push' || github.event.workflow && 'workflow_dispatch' || 'workflow_call' }}"
-for f in release image deploy trailers; do
+for f in release image images deploy trailers; do
   w=.github/workflows/$f.yml
   left=$(E=$emap python3 -c 'import os,sys; s=open(sys.argv[1]).read().replace(os.environ["E"],""); print(s.count("github.event_name"))' "$w")
   if [ "$left" = 0 ]; then ok "$f.yml: github.event_name only through the EVENT map"; else bad "$f.yml: $left github.event_name read(s) outside the EVENT map"; fi
@@ -620,6 +620,8 @@ pick() { # name want(go,status,bun,rust,image as 0/1 string) files...
 pick "go-checks.yml runs go and status" 11000 .github/workflows/go-checks.yml
 pick "a rust fixture runs rust only" 00010 test/fixture-rust/src/lib.rs
 pick "image.yml runs the image tests" 00001 .github/workflows/image.yml
+pick "images.yml runs the image tests" 00001 .github/workflows/images.yml
+pick "test/images.sh runs the image tests" 00001 test/images.sh
 pick "release.yml runs the image tests" 00001 .github/workflows/release.yml
 pick "README runs nothing" 00000 README.md
 pick "ci.yml runs all" 11111 .github/workflows/ci.yml

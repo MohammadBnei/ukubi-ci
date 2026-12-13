@@ -63,7 +63,7 @@ for f in go-checks rust-checks bun-checks trailers release dockerfile-lint; do
   if [ "$(yq '.on.workflow_call.inputs["runs-on"].default' "$W/$f.yml")" = '["k8s-ubuntu-latest"]' ]; then ok "$f: runs-on defaults to the Talos label"
   else bad "$f: runs-on default is not [\"k8s-ubuntu-latest\"]"; fi
 done
-for f in image deploy; do
+for f in image images deploy; do
   if yq '.on.workflow_call.inputs["runs-on"].default // ""' "$W/$f.yml" | grep -q k8s; then bad "$f: must keep the CT 103 labels"; else ok "$f: no Talos default"; fi
 done
 extract dockerfile-lint.yml hadolint "$T/hadolint.sh"
@@ -85,7 +85,7 @@ n=$(yq "[$sel] | length" "$W/deploy.yml")
 if [ "$n" = 4 ] && d=$(diff <(yq -o=json -I0 "$sel" "$W/image.yml") <(yq -o=json -I0 "$sel" "$W/deploy.yml")); then
   ok "deploy: switch, stale guard, bump and commit steps == image.yml"
 else bad "deploy: shared steps drifted from image.yml ($n found): ${d:-}"; fi
-for f in image deploy; do
+for f in image images deploy; do
   # shellcheck disable=SC2016 # a literal ${{, not a shell expansion
   if yq '.jobs[].steps[].run | select(. != null)' "$W/$f.yml" | grep -qF '${{'; then
     bad "$f: an expression inside a run block"
