@@ -365,6 +365,11 @@ gm() { # name want files [built] [guard script]
 gm "several files: a stale one first skips" false "values.yaml other.yaml"
 gm "several files: a stale one second skips" false "other.yaml values.yaml"
 gm "several files: no pin descends, deploys" true "other.yaml third.yaml"
+# A per-line values-key: the descendant pin sits under .hooks.migrate.image.tag, not VALUES_KEY.
+printf 'hooks:\n  migrate:\n    image:\n      tag: "%s@%s"\n' "${B:0:12}" "$D" > "$g/w/mig.yaml"
+: > "$T/out"
+(cd "$g/w" && BUILT=$A GITHUB_RUN_ATTEMPT=2 BRANCH=main PINS="mig.yaml ${A:0:12}@$D .hooks.migrate.image.tag" VALUES_KEY=.image.tag GITHUB_OUTPUT="$T/out" bash "$T/fresh.sh" >"$T/gm" 2>&1)
+if grep -qx ok=false "$T/out"; then ok "guard: a stale pin under a per-line values-key skips"; else bad "guard per-line key: $(cat "$T/out" "$T/gm")"; fi
 gm_fail() { # name pins substring
   (cd "$g/w" && BUILT=$A BRANCH=main PINS=$2 VALUES_KEY=.image.tag GITHUB_OUTPUT="$T/out" bash "$T/fresh.sh" >"$T/gm" 2>&1) \
     && { bad "guard $1 must fail"; return; }
