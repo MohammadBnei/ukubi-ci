@@ -67,6 +67,7 @@ hq-style layout (Dockerfile and context in a subdirectory):
 | `values-file` | `helm/values.yaml` | empty (with `values-files` empty) skips the deploy job |
 | `values-files` | | several values files, newline or space separated, each pinning `values-key` for this same image only (one call per image: wird's adminweb file does not go in the api call), each once; one bump commit. Several images in one commit: `deploy: false` plus [deploy.yml](#deployyml). Replaces `values-file` when set. The stale-run guard skips when any file's pin descends from the built commit; a file already at the pin is skipped, and no file changed means no commit |
 | `version-arg` | `false` | pass `--build-arg VERSION`: `X.Y.Z` when `ref` is a release tag, else `X.Y.Z+<sha12>` on the default branch, else `X.Y.Z-dev+<sha12>` (`0.0.0` before the first release) |
+| `revision-arg` | `''` | name of a build arg (e.g. `REVISION`) that receives the full sha of the commit built; must not also be in `build-args` |
 | `version` | | release.yml's `version` output; needs `version-arg`. Must be `X.Y.Z`, or empty with an empty `ref` |
 | `build-timeout-minutes` | `60` | build job cap (callers cannot set `timeout-minutes` on a `uses:` job; guard is 5, deploy 10). Slowest observed build is about 7 min |
 | `registry-secret-path` | `/` | Infisical folder of `REGISTRY_PASSWORD`. Only that key reaches the build job's env, but the action fetches the whole folder; point this at a folder holding just the password (e.g. `/registry`) to stop app secrets being fetched at all |

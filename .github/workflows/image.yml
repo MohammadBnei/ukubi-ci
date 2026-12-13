@@ -84,9 +84,9 @@ on:
         default: ''
       revision-arg:
         description: >-
-          Name of a build arg that receives this run's commit sha (GITHUB_SHA), e.g. REVISION.
-          Empty: no arg. Read from the runner, not from a with: expression, which Forgejo
-          evaluates empty inside a reusable call.
+          Name of a build arg that receives the full sha of the commit built (ref's commit
+          when ref is set, else this run's), e.g. REVISION. Empty: no arg. Must be a valid
+          arg name and must not also appear in build-args.
         type: string
         default: ''
       version-arg:
