@@ -169,3 +169,77 @@ The default branch only takes reviewed merges, so it can be protected.
   at it. Until then new images build and push but do not deploy.
 - `deploy-branch: ''` keeps the old behaviour (bump on the default branch).
 
+
+## images.yml: N image.yml calls become one
+
+A repo that calls image.yml once per image pays three runner jobs per call
+(guard, build, deploy) and writes one pin commit per call. Separate pin
+commits race: on 2026-12-13 ArgoCD synced agent-fleet on core's pin before
+the migration hook's pin landed, and a migration was skipped. images.yml
+builds every image in one job and pins them in one commit. Nothing is
+released with it yet: a caller moves only after a tag carries images.yml, and
+pins that tag's sha.
+
+For each former call, one object in `images`:
+
+| image.yml input | images.yml |
+|---|---|
+| `image`, `dockerfile`, `context`, `target`, `extra-tags`, `build-args` | the same key in the object |
+| `values-file` | `values-file` in the object (`values-files` has no equivalent: one pin file per image) |
+| `values-key` | `values-key` in the object; the top-level input is only the default |
+| `version-arg: true` | `"version-arg": true`; `version` becomes a top-level input |
+| `deploy: false` (or no values file) | omit `values-file`: built and pushed, never pinned |
+| `runs-on`, `ref`, `layers`, `pull-newer`, `cancel-in-progress`, `registry`, `infisical-auth`, `deploy-branch`, ... | the same top-level input, once |
+
+The `needs:` ordering between the calls goes away (it was only there so the
+migration's pin landed before core's): there is one pin commit. A deploy.yml
+job that joined `deploy: false` builds is replaced by `values-file` on those
+images; keep deploy.yml only when the builds stay in separate calls.
+
+Worked example, agent-fleet's `docker.yml` (v0.11.1, seven image.yml calls:
+core, migration, executor, foreman, provisioner, worker, sidecar):
+
+```yaml
+  images:
+    needs: release
+    permissions:
+      contents: write
+      id-token: write
+    uses: MohammadBnei/ukubi-ci/.github/workflows/images.yml@<40-char sha>
+    with:
+      runs-on: '["ukubi-build"]'
+      ref: ${{ needs.release.outputs.tag }}
+      # Provisioner bakes the release in as FLEET_VERSION (provisioner/Dockerfile).
+      version: ${{ needs.release.outputs.version }}
+      cancel-in-progress: false
+      images: |
+        [
+          {"image": "agent-fleet-core", "dockerfile": "core/Dockerfile",
+           "values-file": "k8s/image-core.yaml"},
+          {"image": "agent-fleet-migration", "dockerfile": "migration/Dockerfile",
+           "values-file": "k8s/image-migration.yaml", "values-key": ".hooks.migrate.image.tag"},
+          {"image": "agent-fleet-executor", "dockerfile": "executor/Dockerfile",
+           "extra-tags": "latest"},
+          {"image": "agent-fleet-foreman", "dockerfile": "foreman/Dockerfile",
+           "values-file": "k8s/image-foreman.yaml", "values-key": ".images.foreman"},
+          {"image": "agent-fleet-provisioner", "dockerfile": "provisioner/Dockerfile",
+           "values-file": "k8s/image-provisioner.yaml", "values-key": ".images.provisioner",
+           "version-arg": true},
+          {"image": "agent-fleet-worker", "dockerfile": "worker/Dockerfile",
+           "values-file": "k8s/image-worker.yaml", "values-key": ".images.worker"},
+          {"image": "agent-fleet-sidecar", "dockerfile": "sidecar/Dockerfile",
+           "values-file": "k8s/image-sidecar.yaml", "values-key": ".images.sidecar"}
+        ]
+```
+
+That is three runner jobs instead of about 21, and one `chore(deploy)` commit
+holding six pins (executor has none: it floats on `latest`, and
+`extra-tags` is pushed on the default branch only). Core and migration land in
+the same commit, so ArgoCD syncs once with both pins and the PreSync migrate
+hook runs the new migration image. Core's `needs: [release, migration]` is
+dropped for the same reason. The repo's check that the workflows write only in
+the release job (agent-fleet's `buildguard`) needs the new job name.
+
+A pin line is now `<values file> <sha12>@sha256:<digest> [values-key]` in
+deploy.yml and image.yml's deploy steps too; the third field defaults to the
+`values-key` input, so existing deploy.yml callers change nothing.

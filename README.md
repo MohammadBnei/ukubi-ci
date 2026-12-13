@@ -1,7 +1,8 @@
 # ukubi-ci
 
 Reusable workflows (`on: workflow_call`) and composite actions shared by the
-ukubi app repos: image build, push and tag bump; Go, Bun and Rust checks; the
+ukubi app repos: image build, push and tag bump (one image, or several in one
+job); Go, Bun and Rust checks; the
 commit-trailer check; releases. They run on Forgejo Actions and GitHub Actions
 alike; moving a caller to Forgejo is [MIGRATION.md](MIGRATION.md).
 
@@ -176,16 +177,82 @@ jobs:
 
 | input | default | |
 |---|---|---|
-| `pins` | required | one `<values file> <sha12>@sha256:<64 hex>` per line; each file once, every file must exist (no skip-if-missing), paths relative to the repo root, no `..`, no symlink |
+| `pins` | required | one `<values file> <sha12>@sha256:<64 hex> [values-key]` per line (the key defaults to the `values-key` input); each file once, every file must exist (no skip-if-missing), paths relative to the repo root, no `..`, no symlink |
 | `built-commit` | required | full sha the images were built from (image.yml's `commit`); all images come from one commit |
-| `values-key` | `.image.tag` | yq path in every file, as in image.yml |
+| `values-key` | `.image.tag` | yq path of a pin line without its own key |
 | `deploy-branch` | `deploy` | as in image.yml |
 | `runs-on` | `["ubuntu-latest"]` | JSON list; the runner needs bash, git and curl (yq is installed by a step) |
 | `commit-author` | `<repo>-ci` | bump commit author name |
 
 The commit subject is `chore(deploy): bump <repo> images`; its body lists the
-pins. A malformed line (bare sha, empty digest on a PR build, a third field)
-fails before any file is edited.
+pins. A malformed line (bare sha, empty digest on a PR build, a third field
+that is not a yq key) fails before any file is edited.
+
+## images.yml
+
+Builds **N images in one build job** and pins them in **one commit**. Same
+security model as image.yml (guard job decides publish and deploy in shell,
+build before the password, one `sudo -n buildah` login, a per-job authfile,
+logout), for a repo with several images.
+
+Which one: **one image, image.yml. Two or more, images.yml.** Calling image.yml
+once per image costs three runner jobs each (guard, build, deploy) and writes
+one pin commit each; images.yml is three jobs in total, whatever the number of
+images. Separate pin commits also race: ArgoCD can sync on the first pin before
+the second lands (agent-fleet, 2026-12-13: core's pin synced before the
+migration hook's, and a DB migration was skipped). One commit lands every pin
+together or none. For images that must roll out together but are built by
+separate calls (ukubi-game), deploy.yml stays.
+
+```yaml
+uses: MohammadBnei/ukubi-ci/.github/workflows/images.yml@<40-char sha>
+with:
+  runs-on: '["ukubi-build"]'
+  ref: ${{ needs.release.outputs.tag }}
+  images: |
+    [
+      {"image": "app-core", "dockerfile": "core/Dockerfile", "values-file": "k8s/image-core.yaml"},
+      {"image": "app-migration", "dockerfile": "migration/Dockerfile",
+       "values-file": "k8s/image-migration.yaml", "values-key": ".hooks.migrate.image.tag"},
+      {"image": "app-executor", "dockerfile": "executor/Dockerfile", "extra-tags": "latest"}
+    ]
+```
+
+`images` is a JSON array, one object per image:
+
+| key | default | |
+|---|---|---|
+| `image` | required | name under the registry; each once |
+| `dockerfile` | required | path from the repo root |
+| `context` | `.` | build context |
+| `target` | | multi-stage `--target` |
+| `values-file` | | the pin file of this image; none means built and pushed, never pinned. Each file once |
+| `values-key` | the `values-key` input | yq path of the tag in that file |
+| `version-arg` | `false` | pass `--build-arg VERSION=...` (from the `version` input, as in image.yml) |
+| `extra-tags` | | newline separated, pushed on the default branch only, never pinned |
+| `build-args` | | newline separated `KEY=VALUE`, after the shared `build-args` input |
+
+Every field is validated in shell before any build, with image.yml's regexes
+(an unknown key is refused, so a typo cannot silently drop a pin). The other
+inputs are image.yml's: `runs-on` (required), `ref`, `build-args` (shared),
+`layers`, `pull-newer`, `version`, `cancel-in-progress`, `deploy`,
+`push-default-branch-only`, `deploy-branch`, `values-key` (the default key),
+`registry`, `registry-secret-path`, `infisical-auth`, `build-timeout-minutes`
+(default 90: the job builds every image). The build job needs `jq` on the
+runner (image.yml's Forgejo OIDC step already did). `build-secrets` reaches
+every image.
+
+Outputs: `tag` (the 12-char sha, the same for every image), `commit` (the full
+built sha) and `digests` (JSON object, image name to digest). The deploy job
+writes one commit, `chore(deploy): bump <repo> images to <tag>`, whose body
+lists one `<values file> <sha12>@<digest> <values-key>` line per pinned image.
+Its stale-run guard, bump and commit steps are image.yml's and deploy.yml's
+byte for byte (`test/images.sh` and `test/reusable.sh` check): a re-run of an
+old run is skipped when any pin descends from the built commit, and a re-run
+of the deploy alone commits nothing. Builds run one after the other in the one
+job and a failing image fails the job before anything is pushed or pinned.
+Concurrency is one group per repo and ref
+(`ukubi-ci-images-<repo>-<ref>`).
 
 ## release.yml
 
