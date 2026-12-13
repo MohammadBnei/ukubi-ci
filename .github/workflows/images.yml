@@ -1,0 +1,746 @@
+# Build N images with buildah in ONE build job, push them to the Zot registry,
+# then pin them all in ONE commit on the deploy branch. image.yml's security
+# model, for a repo with several images: image.yml called per image costs three
+# runner jobs each (guard, build, deploy) and writes one pin commit each, and
+# separate pin commits race (ArgoCD synced on the first pin before the second
+# landed: agent-fleet, 2026-12-13, a migration was skipped). Here the pins of
+# every image land together or not at all. Use image.yml for a repo with one
+# image. The gotchas image.yml's header lists hold here unchanged:
+#   - every buildah call is `sudo -n buildah` (the build-runner sudoers grants
+#     /usr/bin/buildah only; -n fails at once instead of hanging on a prompt)
+#   - --tls-verify=false on login AND push (plain HTTP; LE can't issue for .lan)
+#   - one per-job --authfile, logged in once for every push, then logged out:
+#     every runner sudoes into the same root, so root's shared auth file would
+#     keep the password for later jobs
+#   - build EVERY image BEFORE fetching the password: a broken Dockerfile fails
+#     on its own terms, and the password is never in the env while RUN steps run
+#   - --layers, or buildah caches nothing; --pull=newer, or the base image
+#     stays at the patch the box first pulled (both inputs, default on)
+#   - the deploy job needs always() && result == 'success'
+#   - the bump pushes with GITHUB_TOKEN, which never triggers another run
+#
+# An image without a values-file is built and pushed, never pinned.
+# The caller's job must grant `contents: write` and `id-token: write`, also on
+# pull_request (GitHub checks nested permissions before any job starts).
+# Forgejo ignores permissions; there it passes the universal-auth secrets.
+# Inputs reach scripts through env only, never inline ${{ }}.
+name: images
+
+# Forgejo's switch for the Actions OIDC token (see image.yml).
+enable-openid-connect: true
+on:
+  workflow_call:
+    inputs:
+      runs-on:
+        description: JSON list of runner labels for every job, e.g. '["ukubi-build"]' (buildah with a sudo -n grant).
+        type: string
+        required: true
+      images:
+        description: >-
+          JSON array, one object per image. Keys: image (required, name under the
+          registry), dockerfile (required, relative to the repo root), context
+          (default .), target, values-file (the helm values file that pins this
+          image; none means built and pushed, never pinned), values-key (yq path
+          of the tag, default the values-key input), version-arg (boolean: pass
+          the VERSION build arg, see version), extra-tags (newline separated, as
+          image.yml), build-args (newline separated KEY=VALUE, after the shared
+          ones). Each image and each values-file once.
+        type: string
+        required: true
+      ref:
+        description: Git ref to build (a release tag). Empty builds the triggering commit.
+        type: string
+        default: ''
+      build-args:
+        description: Multiline KEY=VALUE for every image, one per line. Not secret; never put a secret here.
+        type: string
+        default: ''
+      layers:
+        description: Pass --layers (cache intermediate layers on the box).
+        type: boolean
+        default: true
+      pull-newer:
+        description: Pass --pull=newer (refresh the base images).
+        type: boolean
+        default: true
+      version:
+        description: >-
+          The release version (X.Y.Z, release.yml's `version` output) for the
+          VERSION build arg of the images with version-arg. Empty is valid only
+          with an empty ref (no release exists yet).
+        type: string
+        default: ''
+      cancel-in-progress:
+        description: Cancel an older build of the same ref when a newer one starts. false queues (a release caller's tag is pushed before the build).
+        type: boolean
+        default: true
+      deploy:
+        description: Run the deploy job (pin every image that has a values-file). false builds and pushes only.
+        type: boolean
+        default: true
+      push-default-branch-only:
+        description: >-
+          Build everywhere, but log in and push (and so deploy) only on the
+          default branch. For a registry that keeps few tags per repo.
+        type: boolean
+        default: false
+      deploy-branch:
+        description: >-
+          Branch the bump commits to. Default deploy: the default branch only
+          takes reviewed merges, and ArgoCD layers the pin files on this branch
+          over the default branch's values. Set it to '' to commit to the default
+          branch.
+        type: string
+        default: deploy
+      values-key:
+        description: yq path of the quoted tag value for the images without their own values-key, two-space indented YAML.
+        type: string
+        default: .image.tag
+      registry:
+        type: string
+        default: registry.bnei.lan:5000
+      registry-secret-path:
+        description: Infisical folder holding REGISTRY_PASSWORD (see image.yml).
+        type: string
+        default: /
+      build-timeout-minutes:
+        description: Cap for the build job, which builds every image; a hung buildah would hold the shared runner for GitHub's 6 hours.
+        type: number
+        default: 90
+      infisical-auth:
+        description: >-
+          How the build job logs in to Infisical for REGISTRY_PASSWORD: oidc,
+          forgejo, universal (the infisical-client-id and infisical-client-secret
+          secrets), or auto: oidc on github.com, forgejo anywhere else.
+        type: string
+        default: auto
+    # Secrets are not declared here (Forgejo rejects a secrets key under workflow_call).
+    # Callers pass them with secrets: inherit. Used: build-secrets (--secret id=...,
+    # one set for every image), infisical-client-id and infisical-client-secret.
+    outputs:
+      tag:
+        description: The pushed image tag (12-character short sha), the same for every image.
+        value: ${{ jobs.build.outputs.tag }}
+      commit:
+        description: The full sha of the built commit.
+        value: ${{ jobs.build.outputs.commit }}
+      digests:
+        description: JSON object, image name to pushed manifest digest (sha256:...); empty when nothing was pushed.
+        value: ${{ jobs.build.outputs.digests }}
+
+env:
+  REGISTRY: ${{ inputs.registry }}
+  # Not a secret, and an empty secret cost agent-fleet a release once.
+  REGISTRY_USER: ci
+  INFISICAL_DOMAIN: https://infisical.bnei.dev
+  INFISICAL_PROJECT_SLUG: platform-commons-76pb
+  INFISICAL_ENV: dev
+  INFISICAL_IDENTITY_ID: 19807471-d73a-48d4-9e58-1dc34255ef77
+  INFISICAL_FORGEJO_IDENTITY_ID: e49781b3-9cf2-4964-be5b-da50ce8007a2
+
+jobs:
+  # Decides publish, deploy and build in shell, as image.yml's guard does (the
+  # publish step is image.yml's byte for byte; test/images.sh checks). Its
+  # deploy decision reads the values files of ALL images: any one pins.
+  guard:
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      publish: ${{ steps.publish.outputs.value }}
+      deploy: ${{ steps.publish.outputs.deploy }}
+      build: ${{ steps.publish.outputs.build }}
+    steps:
+      # Blank when no image has a values-file; the publish step reads it as VALUES.
+      # test/images.sh runs this block; keep the name.
+      - name: List the values files
+        id: vf
+        env:
+          IMAGES: ${{ inputs.images }}
+        run: |
+          set -euo pipefail
+          echo "value=$(jq -r '[.[] | (.["values-file"] // "") | select(. != "")] | join(" ")' <<<"$IMAGES")" >> "$GITHUB_OUTPUT"
+
+      # test/check.sh runs this block verbatim; keep the name.
+      - name: Decide whether this run may publish
+        id: publish
+        env:
+          EVENT: ${{ github.event_name != 'workflow_call' && github.event_name || github.event.pull_request && 'pull_request' || github.event.workflow_run && 'workflow_run' || github.event.pusher && 'push' || github.event.workflow && 'workflow_dispatch' || 'workflow_call' }}
+          REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          PDBO: ${{ inputs.push-default-branch-only }}
+          DEPLOY: ${{ inputs.deploy }}
+          VALUES: ${{ steps.vf.outputs.value }}
+        run: |
+          set -euo pipefail
+          # Forgejo mis-evaluates long if: expressions that mix ! and && (a
+          # gate that should be false came out true), so every decision is
+          # made here in shell and the gated steps and jobs only read these
+          # outputs. An allowlist: any other event (pull_request,
+          # pull_request_target, workflow_run, schedule, anything new) builds only.
+          case "$EVENT" in push|workflow_dispatch) publish=true ;; *) publish=false ;; esac
+          on_default=false
+          if [ -n "$DEFAULT_BRANCH" ] && [ "$REF" = "refs/heads/$DEFAULT_BRANCH" ]; then on_default=true; fi
+          if [ "$PDBO" = true ] && [ "$on_default" != true ]; then publish=false; fi
+          deploy=false
+          if [ "$publish" = true ] && [ "$on_default" = true ] && [ "$DEPLOY" = true ] && [ -n "$VALUES" ]; then deploy=true; fi
+          # Pull requests never build an image (owner decision, CI/CD split): they
+          # lint the Dockerfile with dockerfile-lint.yml. Images build on main and tags.
+          build=true
+          case "$EVENT" in pull_request|pull_request_target) build=false ;; esac
+          { echo "build=$build"; echo "value=$publish"; echo "deploy=$deploy"; } >> "$GITHUB_OUTPUT"
+          [ "$build" = true ] || echo "::notice::$EVENT on $REF builds nothing: lint the Dockerfile instead"
+          [ "$publish" = true ] || echo "::notice::$EVENT on $REF builds only: no login, push or bump"
+
+  build:
+    needs: guard
+    if: needs.guard.outputs.build == 'true'
+    timeout-minutes: ${{ inputs.build-timeout-minutes }}
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    concurrency:
+      group: ukubi-ci-images-${{ github.repository }}-${{ github.ref }}
+      cancel-in-progress: ${{ inputs.cancel-in-progress }}
+    permissions:
+      contents: read
+      id-token: write # the Infisical OIDC login
+    outputs:
+      tag: ${{ steps.tag.outputs.value }}
+      commit: ${{ steps.commit.outputs.value }}
+      digests: ${{ steps.push.outputs.digests }}
+    steps:
+      # Every field of every image is checked here, before any build, with
+      # image.yml's regexes. Not through ${{ }} into the script: IMAGES is
+      # data. test/images.sh runs this block; keep the name.
+      - name: Check inputs
+        id: check
+        env:
+          IMAGES: ${{ inputs.images }}
+          VALUES_KEY: ${{ inputs.values-key }}
+          VERSION_IN: ${{ inputs.version }}
+          BUILD_ARGS_IN: ${{ inputs.build-args }}
+        run: |
+          set -euo pipefail
+          err() { echo "::error::$*"; exit 1; }
+          command -v jq >/dev/null || err "jq is not installed on this runner"
+          [[ "$VALUES_KEY" =~ ^(\.[A-Za-z0-9_-]+)+$ ]] || err "bad values-key: $VALUES_KEY"
+          jq -e 'type == "array" and length > 0 and all(.[]; type == "object")' <<<"$IMAGES" >/dev/null 2>&1 \
+            || err "images must be a non-empty JSON array of objects"
+          jq -e '
+            def str: . == null or type == "string";
+            all(.[]; (keys - ["image","dockerfile","context","target","values-file","values-key","version-arg","extra-tags","build-args"]) == []
+              and (.image | type) == "string" and (.dockerfile | type) == "string"
+              and (.context | str) and (.target | str) and (.["values-file"] | str) and (.["values-key"] | str)
+              and (.["extra-tags"] | str) and (.["build-args"] | str)
+              and (.["version-arg"] == null or (.["version-arg"] | type) == "boolean"))' <<<"$IMAGES" >/dev/null 2>&1 \
+            || err "images: image and dockerfile are required strings; only image, dockerfile, context, target, values-file, values-key, extra-tags and build-args (strings) and version-arg (boolean) are allowed"
+          path_re='^[A-Za-z0-9._][A-Za-z0-9._/-]*$'
+          anyver=false; seen=' '; seenv=' '
+          while IFS= read -r o; do
+            get() { jq -r --arg k "$1" '.[$k] // "" | tostring' <<<"$o"; }
+            img=$(get image); df=$(get dockerfile); ctx=$(get context); tg=$(get target)
+            vf=$(get values-file); vk=$(get values-key); va=$(get version-arg)
+            [[ "$img" =~ ^[a-z0-9][a-z0-9._/-]*$ ]] || err "bad image name: $img"
+            [[ "$seen" != *" $img "* ]] || err "image listed twice: $img"
+            seen+="$img "
+            [[ "$df" =~ $path_re ]] || err "bad dockerfile for $img: '$df'"
+            [[ "${ctx:-.}" =~ $path_re ]] || err "bad context for $img: '$ctx'"
+            [ -z "$tg" ] || [[ "$tg" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]] || err "bad target for $img: '$tg'"
+            if [ -n "$vf" ]; then
+              [[ "$vf" =~ $path_re && "/$vf/" != *"/./"* && "/$vf/" != *"/../"* && "/$vf/" != *"//"* ]] || err "bad values-file for $img: '$vf'"
+              [[ "$seenv" != *" $vf "* ]] || err "values-file listed twice: $vf (one pin file per image)"
+              seenv+="$vf "
+            fi
+            [ -z "$vk" ] || [[ "$vk" =~ ^(\.[A-Za-z0-9_-]+)+$ ]] || err "bad values-key for $img: '$vk'"
+            while IFS= read -r t; do
+              [ -z "$t" ] || [[ "$t" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]] || err "bad extra-tags line for $img: '$t'"
+            done <<< "$(get extra-tags)"
+            if [ "$va" = true ]; then
+              anyver=true
+              if grep -qE '^[[:space:]]*VERSION=' <<<"$BUILD_ARGS_IN"$'\n'"$(get build-args)"; then
+                err "build-args already sets VERSION for $img; use version-arg or build-args, not both"
+              fi
+            fi
+          done < <(jq -c '.[]' <<<"$IMAGES")
+          if [ "$anyver" != true ] && [ -n "$VERSION_IN" ]; then
+            echo "::warning::version is set but no image has version-arg: no VERSION build arg is passed"
+          fi
+          echo "version-arg=$anyver" >> "$GITHUB_OUTPUT"
+
+      # No token in .git/config: the context (often `.`) holds .git, and RUN
+      # steps or a `COPY . .` would see it on the shared box and in the images.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Compute the image tag
+        id: tag
+        run: echo "value=$(git rev-parse --short=12 HEAD)" >> "$GITHUB_OUTPUT"
+
+      # The commit actually built (inputs.ref may be a release tag).
+      - name: Record the built commit
+        id: commit
+        run: echo "value=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      # As image.yml's: X.Y.Z, or empty with no release ref. One VERSION for
+      # every image that has version-arg, read by the Build step through GITHUB_ENV.
+      - name: Compute the build version
+        if: steps.check.outputs.version-arg == 'true'
+        env:
+          TAG: ${{ steps.tag.outputs.value }}
+          VERSION: ${{ inputs.version }}
+          RELEASE_TAG: ${{ inputs.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || ( -z "$VERSION" && -z "$RELEASE_TAG" ) ]] \
+            || { echo "::error::bad version '$VERSION' (ref '$RELEASE_TAG'): pass release.yml's version output"; exit 1; }
+          # No release ref: this commit is not a release. On the default branch
+          # VERSION is the last release, so X.Y.Z+<sha>, or 0.0.0+<sha> before
+          # the first. Elsewhere it is a dry run: X.Y.Z-dev+<sha>.
+          if [ -z "$RELEASE_TAG" ]; then
+            if [ "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH" ]; then
+              VERSION="${VERSION:-0.0.0}+$TAG"
+            else
+              VERSION="${VERSION:-0.0.0}-dev+$TAG"
+            fi
+          fi
+          echo "VERSION_ARG=VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      # The runner cannot install tools (sudo is buildah-only); the playbook does.
+      - name: Check buildah
+        run: command -v buildah || { echo "::error::buildah is not installed on this runner"; exit 1; }
+
+      # Every image is built before the password is fetched. One failing build
+      # fails the job: nothing is pushed or pinned.
+      - name: Build
+        env:
+          TAG: ${{ steps.tag.outputs.value }}
+          IMAGES: ${{ inputs.images }}
+          BUILD_ARGS: ${{ inputs.build-args }}
+          LAYERS: ${{ inputs.layers }}
+          PULL_NEWER: ${{ inputs.pull-newer }}
+          BUILD_SECRETS: ${{ secrets.build-secrets }}
+        run: |
+          set -euo pipefail
+          sdir=$(mktemp -d); trap 'rm -rf "$sdir"' EXIT
+          secret_args=()
+          while IFS= read -r s; do
+            [ -n "$s" ] || continue
+            id=${s%%=*}; val=${s#*=}
+            [[ "$id" =~ ^[A-Za-z0-9_.-]+$ && "$s" == *=* ]] || { echo "::error::build-secrets lines are id=value"; exit 1; }
+            echo "::add-mask::$val"
+            (umask 077; printf '%s' "$val" > "$sdir/$id")
+            secret_args+=(--secret "id=$id,src=$sdir/$id")
+          done <<< "$BUILD_SECRETS"
+          while IFS= read -r o; do
+            get() { jq -r --arg k "$1" '.[$k] // "" | tostring' <<<"$o"; }
+            img=$(get image); ctx=$(get context); tg=$(get target)
+            args=(--isolation chroot --format docker -f "$(get dockerfile)" -t "$REGISTRY/$img:$TAG")
+            [ "$LAYERS" = true ] && args+=(--layers)
+            [ "$PULL_NEWER" = true ] && args+=(--pull=newer)
+            [ -n "$tg" ] && args+=(--target "$tg")
+            [ "$(get version-arg)" = true ] && [ -n "${VERSION_ARG:-}" ] && args+=(--build-arg "$VERSION_ARG")
+            while IFS= read -r a; do
+              [ -n "$a" ] && args+=(--build-arg "$a")
+            done <<< "$BUILD_ARGS"$'\n'"$(get build-args)"
+            echo "::group::build $img"
+            sudo -n buildah bud "${args[@]}" ${secret_args[@]+"${secret_args[@]}"} "${ctx:-.}"
+            echo "::endgroup::"
+          done < <(jq -c '.[]' <<<"$IMAGES")
+
+      # The action has no single-secret option (a `secret-name` input does not
+      # exist), and export-type env would put EVERY secret at secret-path into
+      # the env of all later steps. So it writes a file (in the workspace, after
+      # the build) and the next step lifts REGISTRY_PASSWORD alone. The identity's
+      # bound claims allow push and workflow_dispatch only, so nothing else asks.
+      # A dedicated folder (input registry-secret-path) keeps the action from
+      # fetching more; the identity itself can still read the whole project.
+      # On Forgejo the login is Forgejo's own OIDC token (method forgejo):
+      # Infisical cannot discover a LAN issuer, so the identity is JWT auth
+      # with the key pasted in, which the action does not speak; the step
+      # after it does the two calls with curl. test/check.sh runs this block
+      # verbatim; keep the name.
+      - name: Pick the Infisical login
+        if: needs.guard.outputs.publish == 'true'
+        id: infisical
+        env:
+          AUTH: ${{ inputs.infisical-auth }}
+          HAVE_CLIENT: ${{ secrets.infisical-client-id != '' && secrets.infisical-client-secret != '' }}
+        run: |
+          set -euo pipefail
+          case "$AUTH" in
+            oidc|forgejo|universal) m=$AUTH ;;
+            # Forgejo's runner sets FORGEJO_ACTIONS (Gitea's GITEA_ACTIONS) and its own server URL.
+            auto) if [ -n "${FORGEJO_ACTIONS:-}${GITEA_ACTIONS:-}" ] || [ "${GITHUB_SERVER_URL:-https://github.com}" != https://github.com ]; then
+                    m=forgejo
+                  else
+                    m=oidc
+                  fi ;;
+            *) echo "::error::infisical-auth is auto, oidc, forgejo or universal, got '$AUTH'"; exit 1 ;;
+          esac
+          if [ "$m" = universal ] && [ "$HAVE_CLIENT" != true ]; then
+            echo "::error::the universal Infisical login needs the infisical-client-id and infisical-client-secret secrets"; exit 1
+          fi
+          echo "method=$m" >> "$GITHUB_OUTPUT"
+
+      - name: Read the registry password from Infisical
+        if: needs.guard.outputs.publish == 'true' && steps.infisical.outputs.method != 'forgejo'
+        uses: Infisical/secrets-action@a663da43e1541832614bfd9dcf9ab67381ea2b98 # v1.0.12
+        with:
+          method: ${{ steps.infisical.outputs.method }}
+          # oidc reads identity-id and oidc-audience; universal the client pair.
+          identity-id: ${{ env.INFISICAL_IDENTITY_ID }}
+          client-id: ${{ secrets.infisical-client-id }}
+          client-secret: ${{ secrets.infisical-client-secret }}
+          oidc-audience: infisical.bnei.dev
+          domain: ${{ env.INFISICAL_DOMAIN }}
+          project-slug: ${{ env.INFISICAL_PROJECT_SLUG }}
+          env-slug: ${{ env.INFISICAL_ENV }}
+          secret-path: ${{ inputs.registry-secret-path }}
+          export-type: file
+          file-output-path: /.infisical-secrets
+
+      # Same file and format as the action writes, REGISTRY_PASSWORD only.
+      # Nothing here echoes a token or the value. test/check.sh runs this
+      # block verbatim; keep the name.
+      - name: Read the registry password over Forgejo OIDC
+        if: needs.guard.outputs.publish == 'true' && steps.infisical.outputs.method == 'forgejo'
+        env:
+          IDENTITY: ${{ env.INFISICAL_FORGEJO_IDENTITY_ID }}
+          SECRET_PATH: ${{ inputs.registry-secret-path }}
+        run: |
+          set -euo pipefail
+          # Every token reaches curl on stdin (-K), never argv: the runner is shared.
+          [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] \
+            || { echo "::error::no Forgejo OIDC token: image.yml and images.yml need enable-openid-connect at workflow level"; exit 1; }
+          case $ACTIONS_ID_TOKEN_REQUEST_URL in *\?*) sep='&' ;; *) sep='?' ;; esac
+          jwt=$(printf 'header = "Authorization: bearer %s"\n' "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            | curl -sS -K - "${ACTIONS_ID_TOKEN_REQUEST_URL}${sep}audience=infisical" | jq -r '.value // empty') || jwt=
+          [ -n "$jwt" ] || { echo "::error::Forgejo returned no OIDC token"; exit 1; }
+          echo "::add-mask::$jwt"
+          r=$(jq -Rn --arg i "$IDENTITY" '{identityId: $i, jwt: input}' <<<"$jwt" \
+            | curl -sS -X POST -H 'Content-Type: application/json' --data @- "$INFISICAL_DOMAIN/api/v1/auth/jwt-auth/login") || r='{}'
+          tok=$(jq -r '.accessToken // empty' <<<"$r" 2>/dev/null) || tok=
+          [ -n "$tok" ] || { echo "::error::Infisical login refused: $(jq -r '.message // "no message"' <<<"$r" 2>/dev/null)"; exit 1; }
+          echo "::add-mask::$tok"
+          v=$(printf 'header = "Authorization: Bearer %s"\n' "$tok" | curl -sSf -K - -G \
+            --data-urlencode "workspaceSlug=$INFISICAL_PROJECT_SLUG" --data-urlencode "environment=$INFISICAL_ENV" \
+            --data-urlencode "secretPath=$SECRET_PATH" "$INFISICAL_DOMAIN/api/v3/secrets/raw/REGISTRY_PASSWORD" \
+            | jq -r '.secret.secretValue // empty') || v=
+          # Revoke whatever happened above; a failed read must not leave the token live.
+          printf 'header = "Authorization: Bearer %s"\ndata = "{\\"accessToken\\":\\"%s\\"}"\n' "$tok" "$tok" \
+            | curl -sS -o /dev/null -K - -X POST -H 'Content-Type: application/json' "$INFISICAL_DOMAIN/api/v1/auth/token/revoke" || true
+          [ -n "$v" ] || { echo "::error::Infisical returned no REGISTRY_PASSWORD"; exit 1; }
+          echo "::add-mask::$v"
+          printf "REGISTRY_PASSWORD='%s'\n" "$v" > "$GITHUB_WORKSPACE/.infisical-secrets"
+
+      # GitHub masks only secrets.*; an unmasked Infisical value leaked a token
+      # in this estate once. The file holds KEY='value' lines; only this one
+      # reaches GITHUB_ENV, and the file is deleted either way.
+      # test/check.sh runs this block verbatim; keep the name.
+      - name: Keep only the registry password
+        if: needs.guard.outputs.publish == 'true'
+        run: |
+          set -euo pipefail
+          f="$GITHUB_WORKSPACE/.infisical-secrets"
+          line=$(grep -m1 "^REGISTRY_PASSWORD='" "$f" || true); rm -f "$f"
+          [ -n "$line" ] || { echo "::error::Infisical returned no REGISTRY_PASSWORD"; exit 1; }
+          # A multi-line password would leave this line without its closing quote.
+          [[ "$line" == REGISTRY_PASSWORD=\'*\' && ${#line} -gt 20 ]] \
+            || { echo "::error::REGISTRY_PASSWORD is empty or not a single line"; exit 1; }
+          pw=${line#REGISTRY_PASSWORD=\'}; pw=${pw%\'}
+          echo "::add-mask::$pw"
+          echo "REGISTRY_PASSWORD=$pw" >> "$GITHUB_ENV"
+
+      # A cancel or timeout between fetch and keep must not leave the file on
+      # the self-hosted workspace.
+      - name: Remove the Infisical secrets file
+        if: always()
+        run: rm -f "$GITHUB_WORKSPACE/.infisical-secrets"
+
+      - name: Registry login
+        if: needs.guard.outputs.publish == 'true'
+        run: |
+          set -euo pipefail
+          [ -n "${REGISTRY_PASSWORD:-}" ] || { echo "::error::Infisical returned no REGISTRY_PASSWORD"; exit 1; }
+          printf '%s' "$REGISTRY_PASSWORD" | sudo -n buildah login \
+            --authfile "$RUNNER_TEMP/registry-auth.json" \
+            --tls-verify=false \
+            --username "$REGISTRY_USER" \
+            --password-stdin "$REGISTRY"
+
+      # One login, every push. The digest is what the deploy pins: a rebuild of the
+      # same commit (base image CVE fix) keeps the sha tag but gets a new digest.
+      - name: Push
+        id: push
+        if: needs.guard.outputs.publish == 'true'
+        env:
+          TAG: ${{ steps.tag.outputs.value }}
+          IMAGES: ${{ inputs.images }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          digests='{}'
+          while IFS= read -r o; do
+            img=$(jq -r '.image' <<<"$o")
+            sudo -n buildah push --authfile "$RUNNER_TEMP/registry-auth.json" \
+              --tls-verify=false --digestfile "$RUNNER_TEMP/digest" "$REGISTRY/$img:$TAG"
+            d=$(cat "$RUNNER_TEMP/digest")
+            digests=$(jq -c --arg i "$img" --arg d "$d" '. + {($i): $d}' <<<"$digests")
+            # Extra tags only from the default branch (a branch build must not move `latest`, and
+            # concurrent refs would race it). A failure here only warns: the sha tag and digest are
+            # pushed, and the deploy must still run. Same local image, so the same manifest.
+            [ "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH" ] || continue
+            while IFS= read -r t; do
+              [ -n "$t" ] || continue
+              rm -f "$RUNNER_TEMP/digest-extra"
+              if sudo -n buildah tag "$REGISTRY/$img:$TAG" "$REGISTRY/$img:$t" \
+                && sudo -n buildah push --authfile "$RUNNER_TEMP/registry-auth.json" \
+                  --tls-verify=false --digestfile "$RUNNER_TEMP/digest-extra" "$REGISTRY/$img:$t"; then
+                [ "$(cat "$RUNNER_TEMP/digest-extra" 2>/dev/null)" = "$d" ] || echo "::warning::$img:$t pushed a different digest than $TAG"
+              else
+                echo "::warning::extra tag $t of $img was not pushed; $TAG is"
+              fi
+            done <<< "$(jq -r '.["extra-tags"] // ""' <<<"$o")"
+          done < <(jq -c '.[]' <<<"$IMAGES")
+          echo "digests=$digests" >> "$GITHUB_OUTPUT"
+
+      # Its own step, so a failed push does not leave the tags in the shared store.
+      - name: Remove the local images
+        if: always() && steps.tag.outputs.value != ''
+        env:
+          TAG: ${{ steps.tag.outputs.value }}
+          IMAGES: ${{ inputs.images }}
+        run: |
+          while IFS= read -r o; do
+            img=$(jq -r '.image' <<<"$o")
+            # Extra tags first: removing the last tag removes the image.
+            while IFS= read -r t; do
+              [ -z "$t" ] || sudo -n buildah rmi "$REGISTRY/$img:$t" || true
+            done <<< "$(jq -r '.["extra-tags"] // ""' <<<"$o")"
+            sudo -n buildah rmi "$REGISTRY/$img:$TAG" || true
+          done < <(jq -c '.[]' <<<"$IMAGES" 2>/dev/null || true)
+
+      # The runner user cannot sudo rm, but buildah can clear its own entry.
+      - name: Registry logout
+        if: always() && needs.guard.outputs.publish == 'true'
+        run: sudo -n buildah logout --authfile "$RUNNER_TEMP/registry-auth.json" "$REGISTRY" || true
+
+  deploy:
+    needs: [guard, build]
+    # Only push/dispatch on the default branch deploys; a branch dispatch builds.
+    # One job, one commit: every pin lands together or not at all.
+    if: always() && needs.build.result == 'success' && needs.guard.outputs.deploy == 'true'
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: 10
+    concurrency:
+      group: ukubi-ci-images-${{ github.repository }}-deploy
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.build.outputs.tag }}
+      BUILT: ${{ needs.build.outputs.commit }}
+      DIGESTS: ${{ needs.build.outputs.digests }}
+      IMAGES: ${{ inputs.images }}
+      VALUES_KEY: ${{ inputs.values-key }}
+      DEPLOY_BRANCH: ${{ inputs.deploy-branch }}
+      BRANCH: ${{ github.event.repository.default_branch }}
+      AUTHOR: ${{ github.event.repository.name }}-ci
+      MESSAGE: 'chore(deploy): bump ${{ github.event.repository.name }} images to ${{ needs.build.outputs.tag }}'
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+
+      # The runner has no yq and sudo is buildah-only: a pinned release, checked by sha256.
+      - name: Install yq
+        run: |
+          set -euo pipefail
+          v=4.44.3
+          sha=a2c097180dd884a8d50c956ee16a9cec070f30a7947cf4ebf87d5f36213e9ed7
+          curl -sSfLo "$RUNNER_TEMP/yq" "https://github.com/mikefarah/yq/releases/download/v$v/yq_linux_amd64"
+          echo "$sha  $RUNNER_TEMP/yq" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/yq"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
+      # Bumps land on their own branch (ukubi option B): the default branch only
+      # takes reviewed merges. A missing deploy branch starts as an orphan
+      # holding only the pin files; the stale check below still reaches the
+      # default branch's history (it unshallows it). A concurrent first push
+      # by another image of the same repo fails the rebase loudly; the next
+      # run lands. test/check.sh runs this block verbatim; keep the name.
+      - name: Switch to the deploy branch
+        run: |
+          set -euo pipefail
+          target=${DEPLOY_BRANCH:-$BRANCH}
+          [ "$target" != "$BRANCH" ] || exit 0
+          if [[ "$target" == -* ]] || ! git check-ref-format --branch "$target" >/dev/null 2>&1; then
+            echo "::error::bad deploy-branch: '$target'"; exit 1
+          fi
+          # The exact ref (ls-remote alone matches by suffix); a failing
+          # ls-remote fails the step instead of reading as "no branch".
+          head=$(git ls-remote origin "refs/heads/$target" | awk -v r="refs/heads/$target" '$2 == r')
+          if [ -n "$head" ]; then
+            git fetch -q origin "+refs/heads/$target:refs/remotes/origin/$target"
+            git checkout -q -B "$target" "refs/remotes/origin/$target"
+          else
+            git checkout -q --orphan "$target"
+            git rm -rqf --cached . >/dev/null
+            git clean -fdxq
+          fi
+
+      # Turns the images' tag and digests into PINS: "<values file> <pin> <values-key>"
+      # per image that has a values-file. No bare-sha fallback: a missing digest
+      # (e.g. the runner dropped the output) must fail, not silently skip.
+      # test/images.sh runs this block; keep the name.
+      - name: Pin the pushed digests
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^[0-9a-f]{12,40}$ ]] || { echo "::error::bad image tag: '$TAG'"; exit 1; }
+          pins=''
+          while IFS=$'\t' read -r img vf key; do
+            d=$(jq -r --arg i "$img" '.[$i] // ""' <<<"$DIGESTS")
+            [[ "$d" =~ ^sha256:[0-9a-f]{64}$ ]] \
+              || { echo "::error::push digest of $img missing or malformed ('$d'): the build job's digests output was empty or dropped"; exit 1; }
+            pins+="$vf $TAG@$d $key"$'\n'
+          done < <(jq -r --arg dk "$VALUES_KEY" '.[] | select((.["values-file"] // "") != "")
+            | [.image, .["values-file"], ((.["values-key"] // "") | if . == "" then $dk else . end)] | @tsv' <<<"$IMAGES")
+          [ -n "$pins" ] || { echo "::error::no image has a values-file"; exit 1; }
+          # Every line ends in the key, so none can equal the delimiter.
+          { echo 'PINS<<PINS_EOF'; printf '%s' "$pins"; echo 'PINS_EOF'; } >> "$GITHUB_ENV"
+
+      # Re-running all jobs of an OLD run would roll the values back. Skip only
+      # on a re-run (attempt > 1; a fresh dispatch, even a rollback, deploys),
+      # when the commit already pinned in ANY file is a strict descendant of
+      # the built one (the tag is a 12-char sha; unknown or ambiguous deploys).
+      # This step, the bump and the commit are byte-identical in image.yml,
+      # deploy.yml and images.yml (test/reusable.sh). test/check.sh runs it verbatim; keep the name.
+      - name: Skip a stale run
+        id: fresh
+        run: |
+          set -euo pipefail
+          [[ "$BUILT" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::built commit missing or malformed ('$BUILT')"; exit 1; }
+          if [ "$(git rev-parse --is-shallow-repository)" = true ]; then git fetch -q --unshallow origin "$BRANCH"; fi
+          # PINS: one "<values file> <sha12>@sha256:<64 hex> [values-key]" per line;
+          # the key defaults to VALUES_KEY.
+          files=(); vals=(); keys=()
+          while read -r f v key extra; do
+            [ -n "$f" ] || continue
+            # No ., .. or empty segment: one spelling per file, so the twice check holds.
+            [[ "$f" =~ ^[A-Za-z0-9._][A-Za-z0-9._/-]*$ && "/$f/" != *"/./"* && "/$f/" != *"/../"* && "/$f/" != *"//"* ]] \
+              || { echo "::error::bad values file: '$f'"; exit 1; }
+            [ ! -L "$f" ] || { echo "::error::values file is a symlink: '$f'"; exit 1; }
+            [[ "$v" =~ ^[0-9a-f]{12,40}@sha256:[0-9a-f]{64}$ && -z "$extra" ]] \
+              || { echo "::error::bad pin for $f: '$v${key:+ $key}${extra:+ $extra}' (want <sha12>@sha256:<64 hex> [values-key])"; exit 1; }
+            key=${key:-$VALUES_KEY}
+            [[ "$key" =~ ^(\.[A-Za-z0-9_-]+)+$ ]] || { echo "::error::bad pin for $f: bad values-key '$key'"; exit 1; }
+            # Every image from the built commit: one rollout, one protocol.
+            [[ "$BUILT" == "${v%%@*}"* ]] \
+              || { echo "::error::pin for $f is not of the built commit '$BUILT': '$v'"; exit 1; }
+            [[ " ${files[*]-} " != *" $f "* ]] || { echo "::error::values file listed twice: '$f'"; exit 1; }
+            files+=("$f"); vals+=("$v"); keys+=("$key")
+          done <<< "$PINS"
+          [ "${#files[@]}" -gt 0 ] || { echo "::error::no values file (no pins)"; exit 1; }
+          stale=
+          for i in "${!files[@]}"; do
+            f=${files[$i]}
+            p=$(yq "${keys[$i]}" "$f" 2>/dev/null || true); p=${p%%@*}
+            pc=$(git rev-parse -q --verify "$p^{commit}" 2>/dev/null || true)
+            if [ "${GITHUB_RUN_ATTEMPT:-1}" -gt 1 ] && [ -n "$pc" ] && [ "$pc" != "$BUILT" ] && git merge-base --is-ancestor "$BUILT" "$pc"; then
+              stale=$pc
+            fi
+          done
+          if [ -n "$stale" ]; then
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::skipping deploy: pinned $stale is newer than built $BUILT; a re-run of an old run must not roll back"
+          else
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # test/check.sh runs this block verbatim against fixtures; keep the name.
+      # yq -i would reformat most values files (drops blank lines), so a
+      # one-line sed does the edit and yq only reads it back. The pin is
+      # <sha>@<digest>: the chart renders repository:<this>, which the kubelet
+      # pulls by digest, so a rebuild rolls out even under IfNotPresent.
+      - name: Bump the pinned image tag
+        if: steps.fresh.outputs.ok == 'true'
+        run: |
+          set -euo pipefail
+          files=(); vals=(); keys=()
+          while read -r f v key extra; do
+            [ -n "$f" ] || continue
+            # No ., .. or empty segment: one spelling per file, so the twice check holds.
+            [[ "$f" =~ ^[A-Za-z0-9._][A-Za-z0-9._/-]*$ && "/$f/" != *"/./"* && "/$f/" != *"/../"* && "/$f/" != *"//"* ]] \
+              || { echo "::error::bad values file: '$f'"; exit 1; }
+            [ ! -L "$f" ] || { echo "::error::values file is a symlink: '$f'"; exit 1; }
+            [[ "$v" =~ ^[0-9a-f]{12,40}@sha256:[0-9a-f]{64}$ && -z "$extra" ]] \
+              || { echo "::error::bad pin for $f: '$v${key:+ $key}${extra:+ $extra}' (want <sha12>@sha256:<64 hex> [values-key])"; exit 1; }
+            key=${key:-$VALUES_KEY}
+            [[ "$key" =~ ^(\.[A-Za-z0-9_-]+)+$ ]] || { echo "::error::bad pin for $f: bad values-key '$key'"; exit 1; }
+            # Every image from the built commit: one rollout, one protocol.
+            [[ "$BUILT" == "${v%%@*}"* ]] \
+              || { echo "::error::pin for $f is not of the built commit '$BUILT': '$v'"; exit 1; }
+            [[ " ${files[*]-} " != *" $f "* ]] || { echo "::error::values file listed twice: '$f'"; exit 1; }
+            files+=("$f"); vals+=("$v"); keys+=("$key")
+          done <<< "$PINS"
+          [ "${#files[@]}" -gt 0 ] || { echo "::error::no values file (no pins)"; exit 1; }
+          for i in "${!files[@]}"; do
+            f=${files[$i]}; TAG=${vals[$i]}; key=${keys[$i]}
+            leaf=${key##*.}
+            dots=${key//[^.]/}
+            indent=$(printf '%*s' $(( (${#dots} - 1) * 2 )) '')
+            # First bump on a deploy branch: the pin file starts as the key alone.
+            if [ -n "${DEPLOY_BRANCH:-}" ] && [ "$DEPLOY_BRANCH" != "${BRANCH:-}" ] && [ ! -e "$f" ]; then
+              mkdir -p "$(dirname "$f")"
+              read -ra segs <<< "${key//./ }"; ind=''
+              {
+                echo "# Image pin, written by ukubi-ci on every deploy; ArgoCD layers it over the default branch's values."
+                for k in "${segs[@]:0:${#segs[@]}-1}"; do echo "$ind$k:"; ind="$ind  "; done
+                echo "$ind$leaf: \"none\""
+              } > "$f"
+            fi
+            [ -f "$f" ] || { echo "::error::$f not found"; exit 1; }
+            # Same sha and digest: nothing to bump. buildah bud is not reproducible
+            # (created timestamp), so any rebuild gets a new digest and redeploys;
+            # only re-running this deploy job alone lands here.
+            if [ "$(yq "$key" "$f")" = "$TAG" ]; then
+              echo "::notice::$f $key is already $TAG"; continue
+            fi
+            orig=$(mktemp); cp "$f" "$orig"
+            sed -i -E "s/^(${indent}${leaf}: \")[^\"]+(\")/\1${TAG}\2/" "$f"
+            # Exactly one line changed: catches a no-op sed (green deploy, old
+            # image) and a second same-named key elsewhere.
+            [ "$(diff "$orig" "$f" | grep -c '^[<>]')" = 2 ] \
+              || { echo "::error::tag bump must change exactly one line of $f"; exit 1; }
+            [ "$(yq "$key" "$f")" = "$TAG" ] \
+              || { echo "::error::tag bump did not land on $key in $f"; exit 1; }
+          done
+
+      # One commit for every file: a multi-image rollout lands atomically.
+      - name: Commit and push
+        if: steps.fresh.outputs.ok == 'true'
+        run: |
+          set -euo pipefail
+          git config user.name "$AUTHOR"
+          git config user.email "noreply@bnei.dev"
+          files=()
+          while read -r f _; do
+            if [ -n "$f" ]; then files+=("$f"); fi
+          done <<< "$PINS"
+          git add -- "${files[@]}"
+          git diff --cached --quiet && exit 0
+          git commit -m "$MESSAGE" -m "$PINS"
+          target=${DEPLOY_BRANCH:-$BRANCH}
+          # Other bumps push to the same branch; retry if it moves.
+          for _ in 1 2 3; do
+            head=$(git ls-remote origin "refs/heads/$target" | awk -v r="refs/heads/$target" '$2 == r')
+            if [ -n "$head" ] && ! git pull -q --rebase origin "$target"; then
+              git rebase --abort 2>/dev/null || true
+              echo "::error::the bump does not rebase onto $target"; exit 1
+            fi
+            git push origin "HEAD:refs/heads/$target" && exit 0
+            sleep 5
+          done
+          echo "::error::could not push the tag bump"; exit 1

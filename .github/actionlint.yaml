@@ -7,3 +7,6 @@ paths:
     ignore:
       # Forgejo's switch for the Actions OIDC token; GitHub has no such key.
       - 'unexpected key "enable-openid-connect" for "workflow" section'
+  .github/workflows/images.yml:
+    ignore:
+      - 'unexpected key "enable-openid-connect" for "workflow" section'
