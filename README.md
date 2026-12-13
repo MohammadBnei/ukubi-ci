@@ -232,14 +232,18 @@ with:
 | `extra-tags` | | newline separated, pushed on the default branch only, never pinned |
 | `build-args` | | newline separated `KEY=VALUE`, after the shared `build-args` input |
 
-Every field is validated in shell before any build, with image.yml's regexes
-(an unknown key is refused, so a typo cannot silently drop a pin). The other
+The fields `image`, `dockerfile`, `context`, `target`, `values-file`,
+`values-key` and `extra-tags` are validated in shell before any build, with
+image.yml's regexes (and no `..` segment in a path); an unknown key is refused,
+so a typo cannot silently drop a pin. Per-image `build-args` are not validated,
+as in image.yml (they are passed quoted, one `--build-arg` per line). The other
 inputs are image.yml's: `runs-on` (required), `ref`, `build-args` (shared),
 `layers`, `pull-newer`, `version`, `cancel-in-progress`, `deploy`,
 `push-default-branch-only`, `deploy-branch`, `values-key` (the default key),
 `registry`, `registry-secret-path`, `infisical-auth`, `build-timeout-minutes`
-(default 90: the job builds every image). The build job needs `jq` on the
-runner (image.yml's Forgejo OIDC step already did). `build-secrets` reaches
+(default 90: the job builds every image) and `group`. The guard, build and
+deploy jobs all need `jq` on the runner (image.yml's Forgejo OIDC step already
+did) and fail with a clear error without it. `build-secrets` reaches
 every image.
 
 Outputs: `tag` (the 12-char sha, the same for every image), `commit` (the full
@@ -250,9 +254,12 @@ Its stale-run guard, bump and commit steps are image.yml's and deploy.yml's
 byte for byte (`test/images.sh` and `test/reusable.sh` check): a re-run of an
 old run is skipped when any pin descends from the built commit, and a re-run
 of the deploy alone commits nothing. Builds run one after the other in the one
-job and a failing image fails the job before anything is pushed or pinned.
-Concurrency is one group per repo and ref
-(`ukubi-ci-images-<repo>-<ref>`).
+job and a failing BUILD fails the job before anything is pushed or pinned. A
+failing PUSH can leave sha tags that no pin commit points at (harmless: nothing
+deploys them): every sha tag is pushed first and the extra tags only after all
+of them, so `latest` never moves ahead of a failed push. Concurrency is one
+group per repo and ref (`ukubi-ci-images-<repo>-<ref>`): one images.yml call per
+workflow, or a distinct `group` input per call when there are several.
 
 ## release.yml
 

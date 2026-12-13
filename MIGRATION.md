@@ -237,8 +237,16 @@ holding six pins (executor has none: it floats on `latest`, and
 `extra-tags` is pushed on the default branch only). Core and migration land in
 the same commit, so ArgoCD syncs once with both pins and the PreSync migrate
 hook runs the new migration image. Core's `needs: [release, migration]` is
-dropped for the same reason. Check agent-fleet's workflow guard test
-(`TestWorkflowsWriteOnlyInReleaseJobs`) against the new job's `contents: write`.
+dropped for the same reason. agent-fleet's workflow guard test
+(`TestWorkflowsWriteOnlyInReleaseJobs`) already exempts a `uses:` of ukubi-ci
+pinned to a 40-character sha, so the new job's `contents: write` passes for
+that reason.
+
+Two behaviour changes to accept. A broken image with no pin (executor) now
+fails the one build job and so holds back the pinned images too, where seven
+separate calls let the others deploy. And the builds run one after another in
+that job, so the deploy happens after the sum of all seven builds, against
+`build-timeout-minutes` (default 90); raise it if the sum can pass that.
 
 A pin line is now `<values file> <sha12>@sha256:<digest> [values-key]` in
 deploy.yml and image.yml's deploy steps too; the third field defaults to the
