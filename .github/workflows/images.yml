@@ -19,7 +19,11 @@
 #   - the deploy job needs always() && result == 'success'
 #   - the bump pushes with GITHUB_TOKEN, which never triggers another run
 #
-# An image without a values-file is built and pushed, never pinned.
+# An image without a values-file is built and pushed, never pinned. A failing
+# BUILD pushes and pins nothing; a failing PUSH can leave sha tags that no pin
+# commit points at (extra tags move only after every sha tag is pushed).
+# One call per workflow: the concurrency group is per repo and ref, so a second
+# call in the same workflow needs its own `group` input.
 # The caller's job must grant `contents: write` and `id-token: write`, also on
 # pull_request (GitHub checks nested permissions before any job starts).
 # Forgejo ignores permissions; there it passes the universal-auth secrets.
@@ -68,6 +72,10 @@ on:
           The release version (X.Y.Z, release.yml's `version` output) for the
           VERSION build arg of the images with version-arg. Empty is valid only
           with an empty ref (no release exists yet).
+        type: string
+        default: ''
+      group:
+        description: Folded into the concurrency group names. Empty is fine for one call per workflow; set a distinct value per call when a workflow calls images.yml more than once.
         type: string
         default: ''
       cancel-in-progress:
@@ -159,6 +167,7 @@ jobs:
           IMAGES: ${{ inputs.images }}
         run: |
           set -euo pipefail
+          command -v jq >/dev/null || { echo "::error::jq is not installed on this runner"; exit 1; }
           echo "value=$(jq -r '[.[] | (.["values-file"] // "") | select(. != "")] | join(" ")' <<<"$IMAGES")" >> "$GITHUB_OUTPUT"
 
       # test/check.sh runs this block verbatim; keep the name.
@@ -198,7 +207,7 @@ jobs:
     timeout-minutes: ${{ inputs.build-timeout-minutes }}
     runs-on: ${{ fromJSON(inputs.runs-on) }}
     concurrency:
-      group: ukubi-ci-images-${{ github.repository }}-${{ github.ref }}
+      group: ukubi-ci-images-${{ github.repository }}-${{ inputs.group && format('{0}-', inputs.group) || '' }}${{ github.ref }}
       cancel-in-progress: ${{ inputs.cancel-in-progress }}
     permissions:
       contents: read
@@ -242,8 +251,8 @@ jobs:
             [[ "$img" =~ ^[a-z0-9][a-z0-9._/-]*$ ]] || err "bad image name: $img"
             [[ "$seen" != *" $img "* ]] || err "image listed twice: $img"
             seen+="$img "
-            [[ "$df" =~ $path_re ]] || err "bad dockerfile for $img: '$df'"
-            [[ "${ctx:-.}" =~ $path_re ]] || err "bad context for $img: '$ctx'"
+            [[ "$df" =~ $path_re && "/$df/" != *"/../"* ]] || err "bad dockerfile for $img: '$df'"
+            [[ "${ctx:-.}" =~ $path_re && "/${ctx:-.}/" != *"/../"* ]] || err "bad context for $img: '$ctx'"
             [ -z "$tg" ] || [[ "$tg" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]] || err "bad target for $img: '$tg'"
             if [ -n "$vf" ]; then
               [[ "$vf" =~ $path_re && "/$vf/" != *"/./"* && "/$vf/" != *"/../"* && "/$vf/" != *"//"* ]] || err "bad values-file for $img: '$vf'"
@@ -481,29 +490,37 @@ jobs:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
+          # Every sha tag first, then the extra tags: a failing push must not
+          # follow a moved `latest`. It can still leave sha tags that no pin
+          # commit points at (harmless: nothing deploys them).
           digests='{}'
           while IFS= read -r o; do
             img=$(jq -r '.image' <<<"$o")
+            rm -f "$RUNNER_TEMP/digest" # a stale digest must never be pinned
             sudo -n buildah push --authfile "$RUNNER_TEMP/registry-auth.json" \
               --tls-verify=false --digestfile "$RUNNER_TEMP/digest" "$REGISTRY/$img:$TAG"
             d=$(cat "$RUNNER_TEMP/digest")
             digests=$(jq -c --arg i "$img" --arg d "$d" '. + {($i): $d}' <<<"$digests")
-            # Extra tags only from the default branch (a branch build must not move `latest`, and
-            # concurrent refs would race it). A failure here only warns: the sha tag and digest are
-            # pushed, and the deploy must still run. Same local image, so the same manifest.
-            [ "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH" ] || continue
-            while IFS= read -r t; do
-              [ -n "$t" ] || continue
-              rm -f "$RUNNER_TEMP/digest-extra"
-              if sudo -n buildah tag "$REGISTRY/$img:$TAG" "$REGISTRY/$img:$t" \
-                && sudo -n buildah push --authfile "$RUNNER_TEMP/registry-auth.json" \
-                  --tls-verify=false --digestfile "$RUNNER_TEMP/digest-extra" "$REGISTRY/$img:$t"; then
-                [ "$(cat "$RUNNER_TEMP/digest-extra" 2>/dev/null)" = "$d" ] || echo "::warning::$img:$t pushed a different digest than $TAG"
-              else
-                echo "::warning::extra tag $t of $img was not pushed; $TAG is"
-              fi
-            done <<< "$(jq -r '.["extra-tags"] // ""' <<<"$o")"
           done < <(jq -c '.[]' <<<"$IMAGES")
+          # Extra tags only from the default branch (a branch build must not move `latest`, and
+          # concurrent refs would race it). A failure here only warns: the sha tags and digests are
+          # pushed, and the deploy must still run. Same local image, so the same manifest.
+          if [ "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH" ]; then
+            while IFS= read -r o; do
+              img=$(jq -r '.image' <<<"$o"); d=$(jq -r --arg i "$img" '.[$i]' <<<"$digests")
+              while IFS= read -r t; do
+                [ -n "$t" ] || continue
+                rm -f "$RUNNER_TEMP/digest-extra"
+                if sudo -n buildah tag "$REGISTRY/$img:$TAG" "$REGISTRY/$img:$t" \
+                  && sudo -n buildah push --authfile "$RUNNER_TEMP/registry-auth.json" \
+                    --tls-verify=false --digestfile "$RUNNER_TEMP/digest-extra" "$REGISTRY/$img:$t"; then
+                  [ "$(cat "$RUNNER_TEMP/digest-extra" 2>/dev/null)" = "$d" ] || echo "::warning::$img:$t pushed a different digest than $TAG"
+                else
+                  echo "::warning::extra tag $t of $img was not pushed; $TAG is"
+                fi
+              done <<< "$(jq -r '.["extra-tags"] // ""' <<<"$o")"
+            done < <(jq -c '.[]' <<<"$IMAGES")
+          fi
           echo "digests=$digests" >> "$GITHUB_OUTPUT"
 
       # Its own step, so a failed push does not leave the tags in the shared store.
@@ -535,7 +552,7 @@ jobs:
     runs-on: ${{ fromJSON(inputs.runs-on) }}
     timeout-minutes: 10
     concurrency:
-      group: ukubi-ci-images-${{ github.repository }}-deploy
+      group: ukubi-ci-images-${{ github.repository }}-${{ inputs.group && format('{0}-', inputs.group) || '' }}deploy
       cancel-in-progress: false
     permissions:
       contents: write
@@ -598,6 +615,7 @@ jobs:
       - name: Pin the pushed digests
         run: |
           set -euo pipefail
+          command -v jq >/dev/null || { echo "::error::jq is not installed on this runner"; exit 1; }
           [[ "$TAG" =~ ^[0-9a-f]{12,40}$ ]] || { echo "::error::bad image tag: '$TAG'"; exit 1; }
           pins=''
           while IFS=$'\t' read -r img vf key; do

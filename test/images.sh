@@ -49,7 +49,7 @@ for j in $(yq '.jobs | keys | .[]' "$WF"); do
   if [ "$(yq ".jobs.$j.timeout-minutes // \"\"" "$WF")" != "" ]; then ok "job $j has timeout-minutes"; else bad "job $j has no timeout-minutes"; fi
 done
 # shellcheck disable=SC2016 # a literal ${{, not a shell expansion
-if [ "$(yq '.jobs.build.concurrency.group' "$WF")" = 'ukubi-ci-images-${{ github.repository }}-${{ github.ref }}' ]; then ok "build: one concurrency group per repo and ref"; else bad "build concurrency group"; fi
+if [ "$(yq '.jobs.build.concurrency.group' "$WF")" = "ukubi-ci-images-\${{ github.repository }}-\${{ inputs.group && format('{0}-', inputs.group) || '' }}\${{ github.ref }}" ]; then ok "build: one concurrency group per repo and ref (and optional group)"; else bad "build concurrency group"; fi
 if [ "$(yq '.jobs.build.if' "$WF")" = "needs.guard.outputs.build == 'true'" ]; then ok "build job reads the guard's build"; else bad "build job if"; fi
 if [ "$(yq '.jobs.deploy.if' "$WF")" = "always() && needs.build.result == 'success' && needs.guard.outputs.deploy == 'true'" ]; then ok "deploy job reads the guard's deploy only"; else bad "deploy job if"; fi
 for sn in "Pick the Infisical login" "Read the registry password from Infisical" "Read the registry password over Forgejo OIDC" "Keep only the registry password" "Registry login" "Push" "Registry logout"; do
@@ -110,6 +110,8 @@ chk 1 "image with a ; refused" '[{"image":"a;id","dockerfile":"D"}]' '' '' "bad 
 chk 1 "image listed twice refused" '[{"image":"a","dockerfile":"D"},{"image":"a","dockerfile":"E"}]' '' '' "image listed twice"
 chk 1 "dockerfile starting with - refused" '[{"image":"a","dockerfile":"-x"}]' '' '' "bad dockerfile"
 chk 1 "dockerfile with a space refused" '[{"image":"a","dockerfile":"a b"}]' '' '' "bad dockerfile"
+chk 1 "dockerfile with .. refused" '[{"image":"a","dockerfile":"../x/Dockerfile"}]' '' '' "bad dockerfile"
+chk 1 "context with .. refused" '[{"image":"a","dockerfile":"D","context":"a/../.."}]' '' '' "bad context"
 chk 1 "context starting with - refused" '[{"image":"a","dockerfile":"D","context":"--squash"}]' '' '' "bad context"
 chk 1 "target with a flag refused" '[{"image":"a","dockerfile":"D","target":"x --y"}]' '' '' "bad target"
 chk 1 "values-file with .. refused" '[{"image":"a","dockerfile":"D","values-file":"../x.yaml"}]' '' '' "bad values-file"
@@ -177,8 +179,15 @@ FAKE_EXTRA_DIGEST=$D2 pushes "$PI"
 if grep -q '::warning::core:latest pushed a different digest' "$T/pmsg" && sed -n 's/^digests=//p' "$T/pgo" | jq -e --arg d "$D1" '.core == $d' >/dev/null; then ok "push: extra-tag digest mismatch only warns"; else bad "push mismatch: $(cat "$T/pmsg")"; fi
 FAKE_FAIL=r/core:latest pushes "$PI"
 if grep -q '::warning::extra tag latest of core was not pushed' "$T/pmsg" && [ "$(sed -n 's/^digests=//p' "$T/pgo" | jq 'length')" = 2 ]; then ok "push: a failing extra tag only warns, every digest kept"; else bad "push extra failure: $(cat "$T/pmsg")"; fi
-FAKE_FAIL=r/ex:0123456789ab pushes "$PI"; rc=$?
 if ! PATH="$T/fake:$PATH" FAKE_FAIL=r/ex:0123456789ab FAKE_OUT=$T/pargs FAKE_DIGEST=$D1 RUNNER_TEMP=$T/rt GITHUB_OUTPUT=$T/pgo GITHUB_REF=refs/heads/main DEFAULT_BRANCH=main TAG=0123456789ab IMAGES=$PI REGISTRY=r bash "$T/push.sh" >/dev/null 2>&1; then ok "push: a failed sha-tag push fails the job"; else bad "push: a failed push passed"; fi
+# A failed sha push of a later image: no extra tag has moved yet.
+: > "$T/pargs"; PATH="$T/fake:$PATH" FAKE_FAIL=r/ex:0123456789ab FAKE_OUT=$T/pargs FAKE_DIGEST=$D1 RUNNER_TEMP=$T/rt GITHUB_OUTPUT=$T/pgo GITHUB_REF=refs/heads/main DEFAULT_BRANCH=main TAG=0123456789ab IMAGES=$PI REGISTRY=r bash "$T/push.sh" >/dev/null 2>&1
+if ! grep -q 'buildah tag' "$T/pargs"; then ok "push: every sha tag goes before any extra tag"; else bad "push order: $(cat "$T/pargs")"; fi
+pushes "$PI"
+if [ "$(grep -n 'buildah tag' "$T/pargs" | head -1 | cut -d: -f1)" = 3 ]; then ok "push: extra tags come after the last sha tag"; else bad "push order: $(cat "$T/pargs")"; fi
+# A stale digest file is never reused: a push that writes none fails the digest read.
+mkdir -p "$T/rt"; printf 'sha256:stale' > "$T/rt/digest";
+if ! PATH="$T/fake:$PATH" RUNNER_TEMP=$T/rt GITHUB_OUTPUT=$T/pgo GITHUB_REF=refs/heads/feat DEFAULT_BRANCH=main TAG=0123456789ab IMAGES=$PI REGISTRY=r bash -c 'sudo() { return 0; }; export -f sudo; . "$0"' "$T/push.sh" >/dev/null 2>&1; then ok "push: a stale digest file is not pinned"; else bad "push: stale digest used"; fi
 step build "Remove the local images" "$T/rmi.sh"
 : > "$T/pargs"; PATH="$T/fake:$PATH" FAKE_OUT="$T/pargs" TAG=0123456789ab IMAGES=$PI REGISTRY=r bash "$T/rmi.sh" >/dev/null 2>&1
 if [ "$(cat "$T/pargs")" = $'buildah rmi r/core:latest\nbuildah rmi r/core:0123456789ab\nbuildah rmi r/ex:0123456789ab' ]; then ok "rmi: per image, extra tags before the sha tag"; else bad "rmi: $(cat "$T/pargs")"; fi
