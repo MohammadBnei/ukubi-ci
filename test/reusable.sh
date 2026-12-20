@@ -241,6 +241,7 @@ audit 0 "ignoring that id passes" 'RUSTSEC-2026-0414' ''
 # 5. go-checks: inputs, gofmt, and the vettool path.
 extract go-checks.yml "Check inputs" "$T/go-in.sh"
 extract go-checks.yml "gofmt" "$T/gofmt.sh"
+extract go-checks.yml "golangci-lint" "$T/golint.sh"
 extract go-checks.yml "go vet -vettool" "$T/vettool.sh"
 extract go-checks.yml "go test" "$T/gotest.sh"
 M=$T/mod; git init -q -b main "$M"; printf 'module example.com/m\n\ngo 1.24\n' > "$M/go.mod"
@@ -259,6 +260,21 @@ go_in 1 "vettool without a version refused" '' example.com/x '' "never @latest"
 go_in 1 "test-flags with ; refused" '' '' '-p 1; id' "test-flags"
 # shellcheck disable=SC2016 # a literal $(, the payload under test
 go_in 1 "test-flags with \$( refused" '' '' '-run $(id)' "test-flags"
+# golangci-lint: the baked binary when version and Go minor match, else go install.
+mkdir -p "$T/lint"
+# shellcheck disable=SC2016 # the stub expands these, not this shell
+printf '#!/bin/sh\nif [ "$1" = version ]; then echo "golangci-lint has version 2.14.0 built with go1.27.0 from x"; else echo "baked $*"; fi\n' > "$T/lint/golangci-lint"
+# shellcheck disable=SC2016
+printf '#!/bin/sh\nif [ "$1" = env ]; then echo "$FAKE_GO"; else mkdir -p "$GOBIN"; printf "#!/bin/sh\\necho built\\n" > "$GOBIN/golangci-lint"; chmod +x "$GOBIN/golangci-lint"; fi\n' > "$T/lint/go"
+chmod +x "$T/lint/golangci-lint" "$T/lint/go"
+golint() { # name version go want
+  local rc=0 out; out=$(cd "$M" && PATH="$T/lint:$PATH" RUNNER_TEMP="$T/lint/rt" FAKE_GO=$3 LINT_VERSION=$2 bash "$T/golint.sh" 2>&1) || rc=$?
+  expect 0 "golangci-lint: $1" "$rc" "$out" "$4"
+}
+golint "the baked one runs when it matches" v2.14.0 go1.27.4 "baked run ./..."
+golint "another version is built" v2.15.0 go1.27.4 built
+golint "a newer Go minor is built" v2.14.0 go1.28.0 built
+golint "go1.2 does not match go1.27" v2.14.0 go1.2.1 built
 mv "$M/go.mod" "$M/go.mod.x"; go_in 1 "no go.mod refused" '' '' '' "Go module"; mv "$M/go.mod.x" "$M/go.mod"
 if command -v go >/dev/null && command -v gofmt >/dev/null; then
   gofmt_run() { local rc=0 out; out=$(cd "$M" && bash "$T/gofmt.sh" 2>&1) || rc=$?; expect "$1" "gofmt: $2" "$rc" "$out" "${3:-}"; }

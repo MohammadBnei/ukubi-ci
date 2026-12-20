@@ -495,7 +495,7 @@ with Go from the module's `go.mod`.
 |---|---|---|
 | `runs-on` | `["k8s-ubuntu-latest"]` | JSON list of runner labels; the default is the Talos runner (ephemeral unprivileged pod, image `ukubi-ci-runner`). CT 103 callers pass `["ubuntu-latest"]` |
 | `working-directory` | `.` | a module directory (holds `go.mod`); a `go.work` root that is not a module rejects `./...` |
-| `golangci-lint-version` | | `vX.Y.Z`; empty skips. Built with `go install` |
+| `golangci-lint-version` | | `vX.Y.Z`; empty skips. The runner image's binary when its version and Go minor match, else built with `go install` |
 | `vettool` | | `pkg@vX.Y.Z` (never `@latest`), run as `go vet -vettool`; empty skips. The hook for ukubicheck |
 | `test-flags` | | extra `go test` flags, e.g. `-p 1` when tests share one database; `[A-Za-z0-9 ._=,/:-]` only |
 | `pre-test` | | a command run at the repo root before the tests, e.g. `docker compose up -d --wait postgres` |
