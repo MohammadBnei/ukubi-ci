@@ -9,11 +9,7 @@ func TestAddConcurrent(t *testing.T) {
 	var c Counter
 	var wg sync.WaitGroup
 	for range 8 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			c.Add(1)
-		}()
+		wg.Go(func() { c.Add(1) })
 	}
 	wg.Wait()
 	if got := c.Value(); got != 8 {

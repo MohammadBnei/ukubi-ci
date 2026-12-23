@@ -743,3 +743,27 @@ What it does:
 `go-cache-save` is a separate action because composite actions have no post
 step; it saves only where `go-cache` decided so, and fails if `go-cache` did
 not run. Self-test: `test/go-cache.sh` runs the decision block for every event.
+
+## go-gate
+
+The Go quality gate in CI. The rules, the linter list and the choice of base are ukubi-go's (its README, "The gate"); the
+version is pinned in the repo's own `dev/gate/go.mod`, and `dev/gate.sh` is the line a laptop runs too. This action adds only the cache.
+
+```yaml
+gate:
+  runs-on: k8s-ubuntu-latest
+  timeout-minutes: 10
+  steps:
+    - uses: actions/checkout@<sha>
+      with: {persist-credentials: false, fetch-depth: 0}   # the gate looks for the merge base and refuses a shallow clone
+    - uses: actions/setup-go@<sha>
+      with: {go-version-file: go.mod, cache: false}
+    - uses: MohammadBnei/ukubi-ci/actions/go-gate@<sha>
+      with:
+        epoch: ${{ vars.CACHE_EPOCH || 'e1' }}
+        # working-directory: server   # where go.mod and dev/gate.sh are, default .
+```
+
+Run the job on every event the repo has, a push to main and the nightly included: with no `if:`, a pull request is held to its
+merge base, a push to the commit before it, a dispatched branch to where it left main, and a nightly to the whole tree. The runner image bakes the gate's golangci-lint; when
+the two versions differ, a job builds its own (some minutes), says so, and the cache keeps it.

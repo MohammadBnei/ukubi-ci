@@ -1,0 +1,38 @@
+name: go-gate
+description: >-
+  The Go quality gate (ukubi-go's ukubicheck gate) in CI: restores this job's cache, runs the repo's own dev/gate.sh, at
+  the version its dev/gate/go.mod pins, and saves the cache on main. Run it after actions/checkout with fetch-depth 0 and
+  actions/setup-go.
+inputs:
+  working-directory:
+    description: The Go module's directory, where dev/gate.sh is.
+    default: .
+  epoch:
+    description: Pass vars.CACHE_EPOCH; bump that variable to purge every cache at once.
+    default: e1
+runs:
+  using: composite
+  steps:
+    # A composite action cannot name its neighbour by path (it would be read in the caller's tree), so these are pinned.
+    - uses: MohammadBnei/ukubi-ci/actions/go-cache@0513a8419d93ff57db8effbb200f6cd041ea541a # v0.19.39
+      with:
+        job: gate
+        epoch: ${{ inputs.epoch }}
+        working-directory: ${{ inputs.working-directory }}
+
+    # golangci-lint's own results go beside Go's build cache, so go-cache carries both. They are there once it has read the
+    # code: a gate that died earlier has nothing worth keeping.
+    - name: Gate
+      id: gate
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: |
+        set -euo pipefail
+        GOLANGCI_LINT_CACHE="$(go env GOCACHE)/golangci-lint"
+        export GOLANGCI_LINT_CACHE
+        trap '[ ! -d "$GOLANGCI_LINT_CACHE" ] || echo "linted=true" >> "$GITHUB_OUTPUT"' EXIT
+        sh dev/gate.sh
+
+    # On findings too: they do not make the cache wrong, and a main that stays red would leave every PR to lint cold.
+    - if: ${{ !cancelled() && steps.gate.outputs.linted == 'true' }}
+      uses: MohammadBnei/ukubi-ci/actions/go-cache-save@0513a8419d93ff57db8effbb200f6cd041ea541a # v0.19.39

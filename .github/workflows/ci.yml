@@ -23,6 +23,7 @@ jobs:
     outputs:
       go: ${{ steps.d.outputs.go }}
       gocache: ${{ steps.d.outputs.gocache }}
+      gate: ${{ steps.d.outputs.gate }}
       status: ${{ steps.d.outputs.status }}
       bun: ${{ steps.d.outputs.bun }}
       rust: ${{ steps.d.outputs.rust }}
@@ -48,6 +49,7 @@ jobs:
           }
           out go '^(\.github/workflows/go-checks\.yml|test/fixture-go/)'
           out gocache '^(actions/go-cache|test/go-cache\.sh$|test/fixture-go/)'
+          out gate '^(actions/go-|test/fixture-go/)'
           out status '^(\.github/workflows/go-checks\.yml|standard-status/)'
           out bun '^(\.github/workflows/bun-checks\.yml|test/fixture-bun/)'
           out rust '^(\.github/workflows/rust-checks\.yml|test/fixture-rust/)'
@@ -159,7 +161,7 @@ jobs:
     uses: ./.github/workflows/go-checks.yml
     with:
       working-directory: test/fixture-go
-      golangci-lint-version: v2.14.0
+      golangci-lint-version: v2.16.0
       # Reaches the vettool path until ukubicheck (ukubi-go) ships.
       vettool: golang.org/x/tools/go/analysis/passes/nilness/cmd/nilness@v0.52.0
       govulncheck: true
@@ -203,6 +205,40 @@ jobs:
           go build ./...
       - uses: ./actions/go-cache-save
 
+  # The gate as a caller runs it: on the event's own base, green on the clean fixture and red on a finding.
+  go-gate-self-test:
+    needs: changes
+    if: needs.changes.outputs.gate == 'true'
+    runs-on: k8s-ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # the gate looks for the merge base
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: test/fixture-go/go.mod
+          cache: false
+      - uses: ./actions/go-gate
+        with:
+          epoch: ${{ vars.CACHE_EPOCH || 'e1' }}
+          working-directory: test/fixture-go
+      - name: Add a finding
+        run: printf 'package counter\n\nimport "os"\n\nfunc drop() { os.Remove("x") }\n' > test/fixture-go/finding.go
+      - uses: ./actions/go-gate
+        id: red
+        continue-on-error: true
+        with:
+          epoch: ${{ vars.CACHE_EPOCH || 'e1' }}
+          working-directory: test/fixture-go
+      - name: The finding failed it
+        env:
+          OUTCOME: ${{ steps.red.outcome }}
+        run: |
+          [ "$OUTCOME" = failure ] || { echo "::error::an unchecked error passed the gate: $OUTCOME"; exit 1; }
+
   status-self-test:
     needs: changes
     if: needs.changes.outputs.status == 'true'
@@ -211,7 +247,7 @@ jobs:
     uses: ./.github/workflows/go-checks.yml
     with:
       working-directory: standard-status
-      golangci-lint-version: v2.14.0
+      golangci-lint-version: v2.16.0
 
   bun-self-test:
     needs: changes
