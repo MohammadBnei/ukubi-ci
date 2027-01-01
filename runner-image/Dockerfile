@@ -3,7 +3,7 @@
 # checksummed (except apt packages and Playwright, which are version-pinned only),
 # so no job installs anything: base + Go + Node + bun + Rust + the
 # lint/codegen binaries + Playwright's Chromium and its OS libraries.
-FROM catthehacker/ubuntu:act-24.04@sha256:3eb6aed9ba79c44a471f9141880ba30ebfbfd210165cadcd40c6b947c8fa869f
+FROM catthehacker/ubuntu:act-24.04@sha256:7c99c826f5053a8276d9fd56afffb230cb5fa6bfad309bbf962e4226afaa3abc
 
 ARG GO_VERSION=1.27.4
 # From https://go.dev/dl/ (go1.27.4.linux-amd64.tar.gz). Bump with GO_VERSION.
